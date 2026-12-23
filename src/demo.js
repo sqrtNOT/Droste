@@ -1,7 +1,7 @@
 /**
  * The example picture, painted in code: an easel in a field, holding a
  * painting of the same field. The balloon and the flowers stand in front of
- * the painting, so they come with a ready-made "keep" mask.
+ * the painting, so they go on a sheet above the nested copy.
  */
 
 export const DEMO_FRAME = { fx: 0.16, fy: 0.045, scale: 0.44, angle: -0.07, twist: 0 };
@@ -249,13 +249,12 @@ function paintForeground(g) {
   }
 }
 
-/** Returns the picture and the alpha of what stands in front of the frame. */
+/** Paint the example as two canvases: the scene, and what stands in front. */
 export function paintDemo(recursion) {
-  const [picture, g] = canvas();
+  const [scene, g] = canvas();
   const [front, f] = canvas();
   paintField(g);
   paintEasel(g, recursion);
   paintForeground(f);
-  g.drawImage(front, 0, 0);
-  return { picture, front };
+  return { scene, front };
 }

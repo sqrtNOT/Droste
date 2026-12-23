@@ -1,17 +1,8 @@
-/** Reading and writing pictures, projects and recordings. */
+/** Pictures, projects and recordings: reading, writing and autosave. */
 
-const MASK_LIMIT = 2048;
+import { copyCanvas, makeCanvas, makeCopySheet, makeSheet } from './document.js';
 
-function fitted(source, width, height, limit) {
-  const k = Math.min(1, limit / Math.max(width, height));
-  const c = document.createElement('canvas');
-  c.width = Math.max(1, Math.round(width * k));
-  c.height = Math.max(1, Math.round(height * k));
-  const g = c.getContext('2d', { willReadFrequently: true });
-  g.imageSmoothingQuality = 'high';
-  g.drawImage(source, 0, 0, c.width, c.height);
-  return c;
-}
+const SIDE_LIMIT = 3072;
 
 export function readImage(url) {
   return new Promise((resolve, reject) => {
@@ -22,7 +13,7 @@ export function readImage(url) {
   });
 }
 
-export function readDataUrl(blob) {
+function readDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
@@ -31,46 +22,169 @@ export function readDataUrl(blob) {
   });
 }
 
-/** Scale a picture for the GPU, and again for the mask. */
-export function preparePicture(source, textureLimit) {
+/** Load an image file onto a canvas no larger than the working limit. */
+export async function readPicture(file) {
+  const img = await readImage(await readDataUrl(file));
+  const { naturalWidth: w, naturalHeight: h } = img;
+  if (!w || !h) throw new Error('This picture has no size. Try exporting it as PNG first.');
+  const k = Math.min(1, SIDE_LIMIT / Math.max(w, h));
+  const c = makeCanvas(w * k, h * k);
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+
+// ---- projects ---------------------------------------------------------------
+
+const toBlob = (canvas) => new Promise((done) => canvas.toBlob(done, 'image/png'));
+const encoded = new WeakMap();
+
+/** PNG of a canvas, reused until the canvas is edited again. */
+async function pngOf(canvas) {
+  const revision = canvas.revision || 0;
+  const known = encoded.get(canvas);
+  if (known?.revision === revision) return known.blob;
+  const blob = await toBlob(canvas);
+  encoded.set(canvas, { revision, blob });
+  return blob;
+}
+
+/** A plain description of the document. Images are Blobs. */
+export async function pack(doc, extras) {
+  const sheets = [];
+  for (const s of [...doc.sheets]) {
+    const { kind, name, opacity, visible } = s;
+    if (kind === 'copy') sheets.push({ kind, name, opacity, visible });
+    else {
+      sheets.push({
+        kind, name, opacity, visible, blend: s.blend, lockAlpha: s.lockAlpha,
+        image: await pngOf(s.canvas), mask: s.mask && await pngOf(s.mask),
+      });
+    }
+  }
+  return { format: 'droste-studio', version: 2, width: doc.w, height: doc.h, sheets, ...extras };
+}
+
+/** The same description as one JSON file, with images as data URLs. */
+export async function toFile(project) {
+  const sheets = [];
+  for (const s of project.sheets) {
+    sheets.push({
+      ...s,
+      ...(s.image && { image: await readDataUrl(s.image) }),
+      ...(s.mask && { mask: await readDataUrl(s.mask) }),
+    });
+  }
+  return new Blob([JSON.stringify({ ...project, sheets })], { type: 'application/json' });
+}
+
+async function loadImage(source) {
+  if (source instanceof Blob) return readImage(await readDataUrl(source));
+  if (typeof source === 'string' && source.startsWith('data:image/')) return readImage(source);
+  throw new Error('This project is damaged: one of its pictures is missing.');
+}
+
+const unit = (v, fallback = 1) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fallback);
+
+/** Rebuild { width, height, sheets } from a packed project. */
+export async function unpack(project, demo) {
+  if (project?.format !== 'droste-studio') {
+    throw new Error('This is not a Droste Studio project. Choose a .json file saved from here.');
+  }
+  if (project.version === 1) return unpackFirstVersion(project, demo);
+  const { width, height } = project;
+  const sizes = [width, height];
+  if (!sizes.every((n) => Number.isInteger(n) && n > 0 && n <= 8192) || !Array.isArray(project.sheets)) {
+    throw new Error('This project is damaged and cannot be opened.');
+  }
+  const draw = async (source) => {
+    const c = makeCanvas(width, height);
+    c.getContext('2d').drawImage(await loadImage(source), 0, 0);
+    return c;
+  };
+  const sheets = [];
+  for (const s of project.sheets) {
+    const common = { name: String(s.name ?? 'Sheet').slice(0, 80), opacity: unit(s.opacity), visible: s.visible !== false };
+    if (s.kind === 'copy') sheets.push(makeCopySheet(common));
+    else {
+      sheets.push(makeSheet(width, height, {
+        ...common,
+        blend: typeof s.blend === 'string' ? s.blend : 'source-over',
+        lockAlpha: s.lockAlpha === true,
+        canvas: await draw(s.image),
+        mask: s.mask ? await draw(s.mask) : null,
+      }));
+    }
+  }
+  if (sheets.filter((s) => s.kind === 'copy').length !== 1) throw new Error('This project is damaged and cannot be opened.');
+  return { width, height, sheets };
+}
+
+/**
+ * Version 1 had one picture and a mask with a cut and a keep channel. Kept
+ * parts become a sheet in front of the copy, and cuts become a sheet mask.
+ */
+async function unpackFirstVersion(project, demo) {
+  const source = project.picture ? await loadImage(project.picture) : demo();
   const w = source.naturalWidth || source.width;
   const h = source.naturalHeight || source.height;
-  if (!w || !h) throw new Error('This picture has no size. Try exporting it as PNG first.');
-  const texture = fitted(source, w, h, textureLimit);
-  const small = fitted(source, w, h, MASK_LIMIT);
-  const rgba = small.getContext('2d').getImageData(0, 0, small.width, small.height).data;
-  return { texture, aspect: w / h, width: small.width, height: small.height, rgba };
+  const k = Math.min(1, SIDE_LIMIT / Math.max(w, h));
+  const width = Math.round(w * k);
+  const height = Math.round(h * k);
+  const picture = makeCanvas(width, height);
+  picture.getContext('2d').drawImage(source, 0, 0, width, height);
+  const marks = makeCanvas(width, height);
+  marks.getContext('2d').drawImage(await loadImage(project.mask), 0, 0, width, height);
+  const { data } = marks.getContext('2d').getImageData(0, 0, width, height);
+  const channel = (value) => {
+    const c = makeCanvas(width, height);
+    const g = c.getContext('2d');
+    const image = g.createImageData(width, height);
+    for (let i = 0; i < data.length; i += 4) image.data[i + 3] = value(data[i], data[i + 1]);
+    g.putImageData(image, 0, 0);
+    return c;
+  };
+  return {
+    width,
+    height,
+    sheets: [
+      makeSheet(width, height, { name: 'Picture', canvas: picture, mask: channel((cut) => 255 - cut) }),
+      makeCopySheet(),
+      makeSheet(width, height, {
+        name: 'In front', canvas: copyCanvas(picture), mask: channel((cut, keep) => (keep * (255 - cut)) / 255),
+      }),
+    ],
+  };
 }
 
-/** Pack the mask into a PNG: red is cut, green is keep. */
-export function maskToUrl(mask) {
-  const c = document.createElement('canvas');
-  c.width = mask.w;
-  c.height = mask.h;
-  const g = c.getContext('2d');
-  const image = g.createImageData(mask.w, mask.h);
-  for (let i = 0; i < mask.w * mask.h; i++) {
-    image.data[i * 4] = mask.data[i * 2];
-    image.data[i * 4 + 1] = mask.data[i * 2 + 1];
-    image.data[i * 4 + 3] = 255;
-  }
-  g.putImageData(image, 0, 0);
-  return c.toDataURL('image/png');
+// ---- autosave ---------------------------------------------------------------
+
+const KEY = 'current';
+
+function store(mode, run) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('droste-studio', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('work');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const task = db.transaction('work', mode);
+      const request = run(task.objectStore('work'));
+      task.oncomplete = () => {
+        db.close();
+        resolve(request.result);
+      };
+      task.onerror = () => reject(task.error);
+      task.onabort = () => reject(task.error);
+    };
+  });
 }
 
-export async function urlToMask(url, mask) {
-  const img = await readImage(url);
-  const c = document.createElement('canvas');
-  c.width = mask.w;
-  c.height = mask.h;
-  const g = c.getContext('2d', { willReadFrequently: true });
-  g.drawImage(img, 0, 0, mask.w, mask.h);
-  const { data } = g.getImageData(0, 0, mask.w, mask.h);
-  for (let i = 0; i < mask.w * mask.h; i++) {
-    mask.data[i * 2] = data[i * 4];
-    mask.data[i * 2 + 1] = data[i * 4 + 1];
-  }
-}
+export const autosave = (project) => store('readwrite', (s) => s.put(project, KEY));
+export const loadAutosave = () => store('readonly', (s) => s.get(KEY));
+
+// ---- saving and recording ---------------------------------------------------
 
 // When published as a claude.ai artifact, saving goes through the host page.
 const hosted = window.claude?.use ? window.claude.use('downloads').catch(() => null) : null;

@@ -1,7 +1,11 @@
 /** Pointer gestures on the stage, and the guides drawn above the picture. */
 
-export const SHAPES = ['lasso', 'box', 'ellipse'];
-const HANDLE = 11;
+import { StrokePath } from './stroke.js';
+import { KNOB } from './transform.js';
+
+export const STROKES = ['brush', 'eraser', 'clone', 'smudge', 'slice'];
+export const OUTLINES = ['lasso', 'box', 'ellipse'];
+const INK = '#ef7d3a';
 
 export class Tools {
   constructor(app, view, overlay) {
@@ -12,6 +16,7 @@ export class Tools {
     this.gesture = null;
     this.hover = null;
     this.spaceHeld = false;
+    this.lastEnd = null;
 
     view.addEventListener('pointerdown', (e) => this.down(e));
     view.addEventListener('pointermove', (e) => this.move(e));
@@ -31,12 +36,6 @@ export class Tools {
     return [e.clientX - b.left - b.width / 2, e.clientY - b.top - b.height / 2];
   }
 
-  modeFor(e) {
-    const { mode } = this.app.state;
-    if (!e.altKey) return mode;
-    return mode === 'cut' ? 'restore' : 'cut';
-  }
-
   wheel(e) {
     e.preventDefault();
     if (this.gesture) return;
@@ -47,136 +46,177 @@ export class Tools {
     this.app.zoom(factor, this.app.state.aimCursor || e.ctrlKey ? this.at(e) : null);
   }
 
+  /** The tool in effect, allowing for keys held down. */
+  toolFor(e) {
+    const { tool } = this.app.state;
+    if (this.spaceHeld || e.button === 1 || e.button === 2) return 'pan';
+    if (e.altKey && (tool === 'brush' || tool === 'fill')) return 'pick';
+    return tool;
+  }
+
   down(e) {
     this.canvas.focus({ preventScroll: true });
     this.canvas.setPointerCapture(e.pointerId);
     const q = this.at(e);
+    this.hover = q;
     this.pointers.set(e.pointerId, q);
     if (this.pointers.size === 2) {
-      if (this.gesture?.painting) this.app.mask.cancel();
+      this.abandon();
       this.gesture = { kind: 'pinch' };
       return;
     }
     if (this.gesture) return;
+    const { app } = this;
+    const tool = this.toolFor(e);
+    app.invalidate();
 
-    const { state, view, mask } = this.app;
-    if (e.button !== 0 || this.spaceHeld || state.tool === 'pan') {
-      this.gesture = { kind: 'pan', last: q };
-    } else if (state.tool === 'frame') {
-      this.gesture = this.grabFrame(q) ?? { kind: 'pan', last: q };
+    if (tool === 'pan') this.gesture = { kind: 'pan', last: q };
+    else if (tool === 'frame') this.gesture = this.grabFrame(q) ?? { kind: 'pan', last: q };
+    else if (tool === 'transform') {
+      const grip = app.transform.active && app.transform.grab(app.view, q);
+      this.gesture = grip ? { kind: 'transform', grip } : { kind: 'pan', last: q };
+    } else if (tool === 'pick') {
+      this.gesture = { kind: 'pick' };
+      app.pickColor(q);
+    } else if (tool === 'fill' || tool === 'wand') {
+      app.pause();
+      app.pickArea(q, tool, e);
+    } else if (OUTLINES.includes(tool)) {
+      app.pause();
+      this.gesture = { kind: tool, start: q, last: q, points: [q], combine: combineFor(e, app.state.combine) };
+    } else if (tool === 'clone' && e.altKey) {
+      app.setCloneSource(q);
     } else {
-      this.app.pause();
-      mask.begin();
-      const mode = this.modeFor(e);
-      const loc = view.locate(...q);
-      if (!loc) return;
-      const layer = mask.targetLayer(view, loc, mode);
-      const needsLayer = state.tool === 'wand' || state.target === 'lock';
-      if (layer === null && needsLayer) {
-        this.app.notify('This spot is already cut. Start on a part of the picture that is still there.');
-        return;
-      }
-      if (state.tool === 'wand') {
-        const p = view.onLayer(loc, layer);
-        mask.wand(p.x, p.y, state.tolerance, mode);
-        this.app.edited(mask.commit());
-        return;
-      }
-      const locked = state.target === 'lock';
-      const isShape = SHAPES.includes(state.tool);
-      const stroke = {
-        mode,
-        hardness: state.hardness,
-        through: state.through > 6 ? Infinity : state.through,
-        layer: locked ? (isShape ? view.canonicalLayer(loc, layer) : layer) : null,
-        arg: loc.arg,
-      };
-      this.gesture = { kind: state.tool, start: q, last: q, points: [q], stroke, painting: true };
-      if (state.tool === 'brush') mask.dab(view, ...q, state.size / 2, stroke);
+      this.startStroke(tool, q, e);
     }
-    this.app.invalidate();
+  }
+
+  startStroke(tool, q, e) {
+    const { app } = this;
+    app.pause();
+    const job = app.strokeJob(tool, q);
+    if (!job) return;
+    if (tool === 'slice') {
+      this.gesture = { kind: 'slice', start: q, last: q, job };
+      return;
+    }
+    app.painter.begin(job);
+    const pen = e.pointerType === 'pen';
+    const path = new StrokePath(job.brush, {
+      fakePressure: !pen, seed: Math.floor(e.timeStamp) + 1, scaleAt: job.scaleAt,
+    });
+    // Shift continues in a straight line from the end of the last stroke.
+    if (e.shiftKey && this.lastEnd) {
+      path.start(...this.lastEnd, 1, e.timeStamp);
+      path.time -= 1e6;
+      app.painter.add(app.view, path.move(...q, pen ? e.pressure : 1, e.timeStamp));
+    } else {
+      path.start(...q, pen ? e.pressure : 1, e.timeStamp);
+    }
+    this.gesture = { kind: 'stroke', path, pen, last: q, job };
   }
 
   move(e) {
     const q = this.at(e);
     this.hover = q;
-    this.hoverMode = this.modeFor(e);
     const previous = this.pointers.get(e.pointerId);
     const g = this.gesture;
     const { app } = this;
     app.invalidate();
     if (!previous || !g) return;
+    this.pointers.set(e.pointerId, q);
 
-    if (g.kind === 'pinch') {
-      const other = [...this.pointers].find(([id]) => id !== e.pointerId)?.[1];
-      if (other) {
-        const was = Math.hypot(previous[0] - other[0], previous[1] - other[1]);
-        const now = Math.hypot(q[0] - other[0], q[1] - other[1]);
-        app.view.pan((q[0] - previous[0]) / 2, (q[1] - previous[1]) / 2);
-        if (was > 10 && now > 10) {
-          app.zoom(now / was, [(q[0] + other[0]) / 2, (q[1] + other[1]) / 2]);
-        }
+    if (g.kind === 'stroke') {
+      const samples = e.getCoalescedEvents?.() ?? [];
+      for (const s of samples.length ? samples : [e]) {
+        app.painter.add(app.view, g.path.move(...this.at(s), g.pen ? s.pressure : 1, s.timeStamp));
       }
+      g.last = q;
+    } else if (g.kind === 'pinch') {
+      const other = [...this.pointers].find(([id]) => id !== e.pointerId)?.[1];
+      if (!other) return;
+      const was = Math.hypot(previous[0] - other[0], previous[1] - other[1]);
+      const now = Math.hypot(q[0] - other[0], q[1] - other[1]);
+      app.view.pan((q[0] - previous[0]) / 2, (q[1] - previous[1]) / 2);
+      if (was > 10 && now > 10) app.zoom(now / was, [(q[0] + other[0]) / 2, (q[1] + other[1]) / 2]);
     } else if (g.kind === 'pan') {
       app.view.pan(q[0] - g.last[0], q[1] - g.last[1]);
+      g.last = q;
+    } else if (g.kind === 'pick') {
+      app.pickColor(q);
+    } else if (g.kind === 'transform') {
+      app.transform.drag(g.grip, app.view.toScene(...q), { free: e.shiftKey, centred: e.altKey });
     } else if (g.kind === 'move-frame' || g.kind === 'turn-frame') {
       this.dragFrame(g, q, e);
-    } else if (g.kind === 'brush') {
-      this.line(g.last, q, g.stroke);
     } else if (g.kind === 'lasso') {
       const [lx, ly] = g.points[g.points.length - 1];
       if (Math.hypot(q[0] - lx, q[1] - ly) > 2) g.points.push(q);
-    } else if (e.shiftKey && g.kind !== 'slice') {
-      // Shift keeps a box square and an ellipse round.
-      const side = Math.max(Math.abs(q[0] - g.start[0]), Math.abs(q[1] - g.start[1]));
-      g.last = [
-        g.start[0] + side * Math.sign(q[0] - g.start[0]),
-        g.start[1] + side * Math.sign(q[1] - g.start[1]),
-      ];
-      this.pointers.set(e.pointerId, q);
-      return;
+      g.last = q;
+    } else {
+      g.last = q;
+      if (!e.shiftKey) return;
+      const dx = q[0] - g.start[0];
+      const dy = q[1] - g.start[1];
+      if (g.kind === 'slice') {
+        // Shift holds a slice to steps of 15 degrees.
+        const turn = Math.round(Math.atan2(dy, dx) / (Math.PI / 12)) * (Math.PI / 12);
+        const d = Math.hypot(dx, dy);
+        g.last = [g.start[0] + Math.cos(turn) * d, g.start[1] + Math.sin(turn) * d];
+      } else {
+        // Shift keeps a box square and an ellipse round.
+        const side = Math.max(Math.abs(dx), Math.abs(dy));
+        g.last = [g.start[0] + side * Math.sign(dx), g.start[1] + side * Math.sign(dy)];
+      }
     }
-    g.last = q;
-    this.pointers.set(e.pointerId, q);
   }
 
   up(e, cancelled = false) {
     this.pointers.delete(e.pointerId);
     const g = this.gesture;
     if (!g || (g.kind === 'pinch' && this.pointers.size > 0)) return;
-    this.gesture = null;
     const { app } = this;
-    if (cancelled && g.painting) {
-      app.mask.cancel();
-    } else if (g.painting) {
-      if (g.kind === 'slice') {
-        g.stroke.arg = null;
-        const loc = app.view.locate(...g.start);
-        if (loc) g.stroke.arg = loc.arg;
-        this.line(g.start, g.last, g.stroke);
-      } else if (g.kind !== 'brush') {
-        const shape = rasterize(this.outline(g), app.view);
-        if (shape) app.mask.fill(app.view, shape, g.stroke);
-      }
-      app.edited(app.mask.commit());
+    app.invalidate();
+    if (cancelled) {
+      this.abandon();
+      return;
+    }
+    this.gesture = null;
+    if (g.kind === 'stroke') {
+      app.painter.add(app.view, g.path.end());
+      app.painter.end();
+      this.lastEnd = g.last;
+      app.edited();
+    } else if (g.kind === 'slice') {
+      if (Math.hypot(g.last[0] - g.start[0], g.last[1] - g.start[1]) < 3) return;
+      app.painter.begin(g.job);
+      const path = new StrokePath({ ...g.job.brush, pressureSize: false, pressureFlow: false }, { scaleAt: g.job.scaleAt });
+      path.start(...g.start, 1, 0);
+      app.painter.add(app.view, [...path.move(...g.last, 1, 1), ...path.end()]);
+      app.painter.end();
+      app.edited();
+    } else if (OUTLINES.includes(g.kind)) {
+      const small = Math.hypot(g.last[0] - g.start[0], g.last[1] - g.start[1]) < 4 && g.points.length < 6;
+      app.selectOutline(small ? null : this.outline(g), g.start, g.combine);
     } else if (g.before) {
       app.frameEdited(g.before);
     }
-    app.invalidate();
   }
 
-  line(a, b, stroke) {
-    const radius = this.app.state.size / 2;
-    const n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / Math.max(1, radius * 0.25)));
-    for (let i = 1; i <= n; i++) {
-      this.app.mask.dab(
-        this.app.view,
-        a[0] + ((b[0] - a[0]) * i) / n,
-        a[1] + ((b[1] - a[1]) * i) / n,
-        radius,
-        stroke,
-      );
-    }
+  /** Drop whatever is in progress without keeping it. */
+  abandon() {
+    const g = this.gesture;
+    this.gesture = null;
+    if (g?.kind === 'stroke') this.app.painter.cancel();
+    if (g?.before) this.app.recursion.set(g.before);
+  }
+
+  /** Called every frame, so a smoothed stroke catches up while held still. */
+  tick(now) {
+    if (this.gesture?.kind !== 'stroke') return;
+    const { app } = this;
+    app.painter.add(app.view, this.gesture.path.tick(now));
+    app.painter.flush();
+    if (this.gesture.path.brush.smoothing > 0) app.invalidate();
   }
 
   outline(g) {
@@ -199,12 +239,56 @@ export class Tools {
     return this.app.recursion.frameCorners().map((p) => this.app.view.fromScene(...p));
   }
 
+  /** The copy's edge on the big picture, following any twist. */
+  drawOutline(g) {
+    const { recursion, view } = this.app;
+    const corners = recursion.frameCorners();
+    const path = new Path2D();
+    let last = null;
+    for (let i = 0; i < 4; i++) {
+      const [a, b] = [corners[i], corners[(i + 1) % 4]];
+      for (let j = 0; j <= 24; j++) {
+        const t = j / 24;
+        const p = view.fromLayer(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0);
+        // A twist splits the edge where it passes into the next layer.
+        const torn = last && recursion.twist && Math.hypot(p[0] - last[0], p[1] - last[1]) > 80;
+        if (last && !torn) path.lineTo(...p);
+        else path.moveTo(...p);
+        last = p;
+      }
+    }
+    g.save();
+    g.setLineDash([7, 6]);
+    outlined(g, path, '#45c9a1');
+    g.restore();
+  }
+
+  /** The width a slice will clear, which may narrow toward the centre. */
+  drawCut(g, { start, last, job }) {
+    const length = Math.hypot(last[0] - start[0], last[1] - start[1]) || 1;
+    const nx = -(last[1] - start[1]) / length;
+    const ny = (last[0] - start[0]) / length;
+    const sides = [[], []];
+    for (let i = 0; i <= 64; i++) {
+      const x = start[0] + ((last[0] - start[0]) * i) / 64;
+      const y = start[1] + ((last[1] - start[1]) * i) / 64;
+      const half = (job.brush.size * (job.scaleAt?.(x, y) ?? 1)) / 2;
+      sides[0].push([x + nx * half, y + ny * half]);
+      sides[1].unshift([x - nx * half, y - ny * half]);
+    }
+    const area = new Path2D();
+    sides.flat().forEach((p, i) => (i ? area.lineTo(...p) : area.moveTo(...p)));
+    g.globalAlpha = 0.4;
+    g.fillStyle = INK;
+    g.fill(area);
+    g.globalAlpha = 1;
+  }
+
   frameHit(q) {
-    const corners = this.corners();
-    const corner = corners.findIndex((c) => Math.hypot(c[0] - q[0], c[1] - q[1]) < HANDLE + 4);
+    const corner = this.corners().findIndex((c) => Math.hypot(c[0] - q[0], c[1] - q[1]) < KNOB + 4);
     if (corner >= 0) return { corner };
     const z = this.app.view.toScene(...q);
-    return this.app.mask.inFrame(...z) ? { corner: -1 } : null;
+    return this.app.recursion.inFrame(...z) ? { corner: -1 } : null;
   }
 
   grabFrame(q) {
@@ -213,11 +297,9 @@ export class Tools {
     this.app.pause();
     const r = this.app.recursion;
     const before = r.params();
-    if (hit.corner < 0) {
-      return { kind: 'move-frame', last: q, before, grab: this.app.view.toScene(...q) };
-    }
+    if (hit.corner < 0) return { kind: 'move-frame', before, grab: this.app.view.toScene(...q) };
     const w = r.aspect / 2;
-    return { kind: 'turn-frame', last: q, before, local: [[-w, -0.5], [w, -0.5], [w, 0.5], [-w, 0.5]][hit.corner] };
+    return { kind: 'turn-frame', before, local: [[-w, -0.5], [w, -0.5], [w, 0.5], [-w, 0.5]][hit.corner] };
   }
 
   dragFrame(g, q, e) {
@@ -238,72 +320,51 @@ export class Tools {
   // ---- guides ------------------------------------------------------------
 
   draw(dpr) {
-    const { app, overlay } = this;
+    const { app, overlay, gesture } = this;
     const { state, view, recursion } = app;
     const g = overlay.getContext('2d');
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.clearRect(0, 0, overlay.width, overlay.height);
     g.setTransform(dpr, 0, 0, dpr, overlay.width / 2, overlay.height / 2);
-    const mode = this.gesture?.stroke?.mode ?? this.hoverMode ?? state.mode;
-    const color = mode === 'cut' ? '#ff6f5e' : '#45c9a1';
 
-    if (state.limit || state.tool === 'frame') {
-      const [x, y] = view.fromScene(recursion.cx, recursion.cy);
-      const cross = new Path2D();
-      for (const [a, b] of [[4, 14], [-4, -14]]) {
-        cross.moveTo(x + a, y);
-        cross.lineTo(x + b, y);
-        cross.moveTo(x, y + a);
-        cross.lineTo(x, y + b);
-      }
-      outlined(g, cross, '#ef7d3a');
+    if (state.limit || state.tool === 'frame') cross(g, view.fromScene(recursion.cx, recursion.cy), INK);
+    if (state.tool === 'frame') handles(g, this.corners());
+    else if (state.outline && app.doc.copy.visible) this.drawOutline(g);
+    if (app.transform.active) {
+      const corners = app.transform.corners(view);
+      const knob = app.transform.knob(view);
+      const stem = new Path2D();
+      stem.moveTo((corners[0][0] + corners[1][0]) / 2, (corners[0][1] + corners[1][1]) / 2);
+      stem.lineTo(...knob);
+      outlined(g, stem, INK);
+      handles(g, corners, [knob]);
     }
 
-    if (state.tool === 'frame') {
-      const c = this.corners();
-      const box = new Path2D();
-      c.forEach((p, i) => (i ? box.lineTo(...p) : box.moveTo(...p)));
-      box.closePath();
-      outlined(g, box, '#ef7d3a');
-      for (const [x, y] of c) {
-        g.fillStyle = '#efe8d9';
-        g.strokeStyle = '#131c23';
-        g.lineWidth = 1.5;
-        g.beginPath();
-        g.arc(x, y, HANDLE / 2 + 1, 0, 7);
-        g.fill();
-        g.stroke();
-      }
-    }
-
-    const s = this.gesture;
-    if (s?.painting && s.kind === 'slice') {
+    const size = (app.brush?.size ?? 0) * (this.hover ? gesture?.job?.scaleAt?.(...this.hover) ?? 1 : 1);
+    if (gesture?.kind === 'slice') {
       const line = new Path2D();
-      line.moveTo(...s.start);
-      line.lineTo(...s.last);
-      g.globalAlpha = 0.45;
-      g.strokeStyle = color;
-      g.lineWidth = state.size;
-      g.lineCap = 'round';
-      g.stroke(line);
-      g.globalAlpha = 1;
-      outlined(g, line, color);
-    } else if (s?.painting && SHAPES.includes(s.kind)) {
+      line.moveTo(...gesture.start);
+      line.lineTo(...gesture.last);
+      this.drawCut(g, gesture);
+      outlined(g, line, INK);
+    } else if (OUTLINES.includes(gesture?.kind)) {
       const path = new Path2D();
-      this.outline(s).forEach((p, i) => (i ? path.lineTo(...p) : path.moveTo(...p)));
+      this.outline(gesture).forEach((p, i) => (i ? path.lineTo(...p) : path.moveTo(...p)));
       path.closePath();
-      g.globalAlpha = 0.25;
-      g.fillStyle = color;
-      g.fill(path);
-      g.globalAlpha = 1;
-      outlined(g, path, color);
+      outlined(g, path, '#efe8d9');
     }
 
-    const brushing = (state.tool === 'brush' || state.tool === 'slice') && !this.spaceHeld;
-    if (brushing && this.hover && s?.kind !== 'pan') {
+    if (state.tool === 'clone' && app.cloneSource) {
+      const { x, y, layer } = app.cloneSource;
+      cross(g, view.fromLayer(x, y, layer - view.layer), INK);
+    }
+
+    const brushing = STROKES.includes(state.tool) && !this.spaceHeld;
+    if (brushing && this.hover && gesture?.kind !== 'pan') {
       const ring = new Path2D();
-      ring.arc(...this.hover, state.size / 2, 0, 7);
-      outlined(g, ring, color);
+      ring.arc(...this.hover, Math.max(2, size / 2), 0, 7);
+      outlined(g, ring, '#efe8d9');
+      if (size > 60) cross(g, this.hover, '#efe8d9', 0, 4);
     }
     this.canvas.style.cursor = this.cursor(brushing);
   }
@@ -317,8 +378,19 @@ export class Tools {
       const hit = this.hover && this.frameHit(this.hover);
       return !hit ? 'grab' : hit.corner < 0 ? 'move' : 'crosshair';
     }
+    if (tool === 'transform') {
+      const grip = this.hover && this.app.transform.active && this.app.transform.grab(this.app.view, this.hover);
+      return !grip ? 'grab' : grip.how === 'move' ? 'move' : 'crosshair';
+    }
     return 'crosshair';
   }
+}
+
+export function combineFor(e, fallback) {
+  if (e.shiftKey && e.altKey) return 'keep';
+  if (e.shiftKey) return 'add';
+  if (e.altKey) return 'cut';
+  return fallback;
 }
 
 function outlined(g, path, color) {
@@ -331,25 +403,29 @@ function outlined(g, path, color) {
   g.stroke(path);
 }
 
-/** Turn an outline into antialiased coverage bytes, clipped to the view. */
-function rasterize(points, view) {
-  const xs = points.map((p) => p[0]);
-  const ys = points.map((p) => p[1]);
-  const x = Math.floor(Math.max(-view.w / 2, Math.min(...xs)));
-  const y = Math.floor(Math.max(-view.h / 2, Math.min(...ys)));
-  const w = Math.ceil(Math.min(view.w / 2, Math.max(...xs))) - x;
-  const h = Math.ceil(Math.min(view.h / 2, Math.max(...ys))) - y;
-  if (points.length < 3 || w < 2 || h < 2) return null;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  const g = c.getContext('2d', { willReadFrequently: true });
-  g.translate(-x, -y);
-  g.beginPath();
-  points.forEach((p, i) => (i ? g.lineTo(...p) : g.moveTo(...p)));
-  g.fill();
-  const rgba = g.getImageData(0, 0, w, h).data;
-  const data = new Uint8Array(w * h);
-  for (let i = 0; i < data.length; i++) data[i] = rgba[i * 4 + 3];
-  return { x, y, w, h, data };
+function cross(g, [x, y], color, from = 4, to = 14) {
+  const path = new Path2D();
+  for (const [a, b] of [[from, to], [-from, -to]]) {
+    path.moveTo(x + a, y);
+    path.lineTo(x + b, y);
+    path.moveTo(x, y + a);
+    path.lineTo(x, y + b);
+  }
+  outlined(g, path, color);
+}
+
+function handles(g, corners, extra = []) {
+  const box = new Path2D();
+  corners.forEach((p, i) => (i ? box.lineTo(...p) : box.moveTo(...p)));
+  box.closePath();
+  outlined(g, box, INK);
+  for (const [x, y] of [...corners, ...extra]) {
+    g.fillStyle = '#efe8d9';
+    g.strokeStyle = '#131c23';
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.arc(x, y, KNOB / 2 + 1, 0, 7);
+    g.fill();
+    g.stroke();
+  }
 }

@@ -1,7 +1,7 @@
 /**
  * Draws the nested picture with one fragment shader pass. No layer is ever
  * drawn as geometry: each pixel works out its own address in log space, then
- * composites the layers that contain it from front (largest) to back.
+ * composites the layers that contain it, from the innermost outward.
  */
 
 import { MAX_LAYERS } from './recursion.js';
@@ -24,17 +24,17 @@ uniform vec2 uLogA;
 uniform float uAspect;
 uniform float uReach;    // farthest picture corner from the limit point
 uniform int uLayers;
-uniform float uFirst;    // frontmost layer that exists
+uniform float uFirst;    // largest layer that exists
 uniform float uLayerBase;
-uniform float uAutoCut;
+uniform float uCopy;     // opacity of the nested copy
 uniform float uFeather;
-uniform float uUnderlay;
 uniform float uTint;
-uniform float uMarks;
+uniform float uAnts;     // -1 without a selection, else the phase
 uniform vec3 uBackground;
-uniform vec2 uHeights;   // picture and mask heights in texels
-uniform sampler2D uPicture;
-uniform sampler2D uMask;
+uniform float uHeight;   // picture height in texels
+uniform sampler2D uBack;
+uniform sampler2D uFront;
+uniform sampler2D uSelection;
 out vec4 color;
 
 vec2 mul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
@@ -46,8 +46,15 @@ float inset(vec2 u) {
   return min(d.x, d.y);
 }
 
-vec3 layerColor(float k) {
-  return 0.55 + 0.45 * cos(6.28318 * (k * 0.29 + vec3(0.02, 0.35, 0.68)));
+vec4 tinted(vec4 c, float k) {
+  vec3 hue = 0.55 + 0.45 * cos(6.28318 * (k * 0.29 + vec3(0.02, 0.35, 0.68)));
+  return vec4(mix(c.rgb, hue * dot(c.rgb, vec3(0.3, 0.5, 0.2)) * 1.5, uTint), c.a);
+}
+
+vec4 over(vec4 top, vec4 under) { return top + (1.0 - top.a) * under; }
+
+float chosen(vec2 u, vec2 d) {
+  return step(0.5, textureLod(uSelection, vec2((u.x + d.x) / uAspect + 0.5, u.y + d.y + 0.5), 0.0).a);
 }
 
 void main() {
@@ -59,65 +66,50 @@ void main() {
   vec2 w = mul(uGamma, vec2(log(r), atan(d.y, d.x)));
   float unit = length(uGamma) * length(uStep) / r;  // pixel size per |u - c|
 
-  float last = floor((log(uReach) - w.x) / -uLogA.x);
-  float k = max(last - float(uLayers) + 1.0, uFirst);
-  vec2 rel = expc(w - k * uLogA);
+  float last = max(floor((log(uReach) - w.x) / -uLogA.x), uFirst);
+  float first = max(last - float(uLayers) + 1.0, uFirst);
 
+  // Innermost layer first. Each step lays the picture so far into the frame of
+  // the layer around it: back sheets, then the copy, then front sheets.
   vec4 sum = vec4(0.0);
-  float cutMark = 0.0;
-  float keepMark = 0.0;
-
+  float edge = 0.0;
+  float ants = 0.0;
+  float k = last;
   for (int i = 0; i < ${MAX_LAYERS}; i++) {
-    if (k > last || sum.a > 0.995) break;
-    vec2 next = expc(w - (k + 1.0) * uLogA);
+    if (k < first) break;
+    vec2 rel = expc(w - k * uLogA);
     vec2 u = uLimit + rel;
     float px = unit * length(rel);
-    // The edge fades one pixel late so it never shows a seam in the opening.
-    float cover = clamp(inset(u) / px + 1.5, 0.0, 1.0);
+    vec2 uv = vec2(u.x / uAspect + 0.5, u.y + 0.5);
+    float lod = max(0.0, log2(px * uHeight) - 0.35);
 
-    if (cover > 0.0) {
-      vec2 uv = vec2(u.x / uAspect + 0.5, u.y + 0.5);
-      vec4 pic = textureLod(uPicture, uv, max(0.0, log2(px * uHeights.x) - 0.35));
-      vec2 m = textureLod(uMask, uv, max(0.0, log2(px * uHeights.y))).rg;
-      float npx = unit * length(next);
-      float opening = uAutoCut * clamp((inset(uLimit + next) + 0.5 * npx) / (npx + uFeather), 0.0, 1.0);
-      float show = cover * (1.0 - max(m.r, opening * (1.0 - m.g)));
-      float left = 1.0 - sum.a;
-      cutMark += left * cover * m.r * (1.0 - opening);
-      keepMark += left * opening * m.g;
+    // The copy built so far, clipped to its own rectangle.
+    sum *= edge * uCopy;
+    ants *= edge;
+    if (sum.a < 0.999) sum = over(sum, tinted(textureLod(uBack, uv, lod), k + uLayerBase));
+    vec4 front = textureLod(uFront, uv, lod);
+    if (front.a > 0.0) sum = over(tinted(front, k + uLayerBase), sum);
 
-      // The picture texture is premultiplied.
-      vec3 rgb = mix(pic.rgb, layerColor(k + uLayerBase) * dot(pic.rgb, vec3(0.3, 0.5, 0.2)) * 1.5, uTint);
-      sum += left * show * vec4(rgb, pic.a);
+    // The mark is drawn just inside the edge, a pixel and a half wide.
+    if (uAnts >= 0.0 && px * uHeight < 14.0 && inset(u) > 0.0) {
+      float s = 1.5 * px;
+      float n = chosen(u, vec2(s, 0.0)) + chosen(u, vec2(-s, 0.0)) + chosen(u, vec2(0.0, s)) + chosen(u, vec2(0.0, -s));
+      if (chosen(u, vec2(0.0)) > 0.5 && n < 3.5) ants = 1.0;
     }
-    rel = next;
-    k += 1.0;
+
+    edge = clamp((inset(u) + 0.5 * px) / (px + uFeather), 0.0, 1.0);
+    k -= 1.0;
   }
-
-  // Where every layer is cut away, show the enclosing picture as it was before
-  // the copy covered it: deepest layer first, ignoring the automatic opening.
-  if (uUnderlay > 0.0 && sum.a < 0.995) {
-    k = last;
-    for (int i = 0; i < ${MAX_LAYERS}; i++) {
-      if (i >= uLayers || k < uFirst || sum.a > 0.995) break;
-      rel = expc(w - k * uLogA);
-      vec2 u = uLimit + rel;
-      float px = unit * length(rel);
-      float cover = clamp(inset(u) / px + 1.5, 0.0, 1.0);
-      if (cover > 0.0) {
-        vec2 uv = vec2(u.x / uAspect + 0.5, u.y + 0.5);
-        vec4 pic = textureLod(uPicture, uv, max(0.0, log2(px * uHeights.x) - 0.35));
-        float cut = textureLod(uMask, uv, max(0.0, log2(px * uHeights.y))).r;
-        sum += (1.0 - sum.a) * cover * (1.0 - cut) * pic;
-      }
-      k -= 1.0;
-    }
+  // The outermost picture ends at a clean edge of its own.
+  if (uFirst > -1e8 && first == uFirst) {
+    vec2 rel = expc(w - uFirst * uLogA);
+    sum *= clamp(inset(uLimit + rel) / (unit * length(rel)) + 0.5, 0.0, 1.0);
   }
 
   vec3 rgb = sum.rgb + (1.0 - sum.a) * uBackground;
-  float stripe = 0.35 + 0.3 * step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y) / 10.0));
-  rgb = mix(rgb, vec3(1.0, 0.33, 0.27), uMarks * stripe * clamp(cutMark, 0.0, 1.0));
-  rgb = mix(rgb, vec3(0.22, 0.78, 0.63), uMarks * stripe * clamp(keepMark, 0.0, 1.0));
+  if (ants > 0.5) {
+    rgb = vec3(step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y) / 11.0 - uAnts)));
+  }
   color = vec4(rgb, 1.0);
 }`;
 
@@ -127,7 +119,6 @@ export class Renderer {
     if (!gl) throw new Error('WebGL 2 is not available');
     this.canvas = canvas;
     this.gl = gl;
-    this.maxTexture = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE));
     this.build();
   }
 
@@ -152,65 +143,55 @@ export class Renderer {
       const { name } = gl.getActiveUniform(program, i);
       this.at[name] = gl.getUniformLocation(program, name);
     }
-    gl.uniform1i(this.at.uPicture, 0);
-    gl.uniform1i(this.at.uMask, 1);
     gl.bindVertexArray(gl.createVertexArray());
-    this.picture = this.texture(0);
-    this.mask = this.texture(1);
-    this.maskSize = null;
-  }
-
-  texture(slot) {
-    const { gl } = this;
-    const t = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + slot);
-    gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    return t;
-  }
-
-  setPicture(source) {
-    const { gl } = this;
-    gl.activeTexture(gl.TEXTURE0);
+    ['uBack', 'uFront', 'uSelection'].forEach((name, slot) => {
+      gl.uniform1i(this.at[name], slot);
+      gl.activeTexture(gl.TEXTURE0 + slot);
+      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+      const smooth = slot < 2;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, smooth ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    });
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, source);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    this.pictureHeight = source.height;
+    this.size = null;
   }
 
-  /** Send only the part of the mask that changed since the last frame. */
-  syncMask(mask) {
+  /** Send the parts of the document that changed since the last frame. */
+  sync(doc) {
     const { gl } = this;
-    const size = `${mask.w}x${mask.h}`;
-    if (!mask.stale && this.maskSize === size) return;
-    gl.activeTexture(gl.TEXTURE1);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    if (this.maskSize !== size) {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, mask.w, mask.h, 0, gl.RG, gl.UNSIGNED_BYTE, mask.data);
-      this.maskSize = size;
-    } else {
-      const { x0, y0, x1, y1 } = mask.stale;
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, mask.w);
-      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, x0);
-      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y0);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y0, x1 - x0 + 1, y1 - y0 + 1, gl.RG, gl.UNSIGNED_BYTE, mask.data);
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
-      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
-      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    const size = `${doc.w}x${doc.h}`;
+    if (this.size !== size || doc.stale) {
+      const whole = this.size !== size;
+      const { x, y, w, h } = doc.stale ?? doc.all;
+      [doc.back, doc.front].forEach((canvas, slot) => {
+        gl.activeTexture(gl.TEXTURE0 + slot);
+        if (whole) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+        } else {
+          gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, x);
+          gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+          gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+          gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+        }
+        gl.generateMipmap(gl.TEXTURE_2D);
+      });
+      doc.stale = null;
+      this.size = size;
     }
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    mask.stale = null;
+    if (doc.selectionStale) {
+      gl.activeTexture(gl.TEXTURE2);
+      if (doc.selection) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, doc.selection);
+      doc.selectionStale = false;
+    }
   }
 
-  draw(view, mask, look) {
+  draw(view, doc, look) {
     const { gl, at, canvas } = this;
     const { r } = view;
-    this.syncMask(mask);
+    this.sync(doc);
     const dpr = canvas.width / view.w;
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.uniform2f(at.uSize, canvas.width, canvas.height);
@@ -221,16 +202,23 @@ export class Renderer {
     gl.uniform2f(at.uLogA, r.ls, r.angle);
     gl.uniform1f(at.uAspect, r.aspect);
     gl.uniform1f(at.uReach, r.rMax);
-    gl.uniform1i(at.uLayers, Math.min(MAX_LAYERS, r.slack + look.layers));
-    gl.uniform1f(at.uFirst, mask.isSealed() ? 0 : -1e9);
+    gl.uniform1i(at.uLayers, Math.min(MAX_LAYERS, r.slack + 7));
+    gl.uniform1f(at.uFirst, doc.closed ? 0 : -1e9);
     gl.uniform1f(at.uLayerBase, view.layer % 100);
-    gl.uniform1f(at.uAutoCut, mask.autoCut ? 1 : 0);
+    gl.uniform1f(at.uCopy, doc.copy.visible ? doc.copy.opacity : 0);
     gl.uniform1f(at.uFeather, look.feather);
-    gl.uniform1f(at.uUnderlay, look.underlay ? 1 : 0);
     gl.uniform1f(at.uTint, look.tint ? 0.7 : 0);
-    gl.uniform1f(at.uMarks, look.marks ? 1 : 0);
+    gl.uniform1f(at.uAnts, doc.selection && look.ants !== false ? look.phase || 0 : -1);
     gl.uniform3fv(at.uBackground, look.background);
-    gl.uniform2f(at.uHeights, this.pictureHeight, mask.h);
+    gl.uniform1f(at.uHeight, doc.h);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /** Colour at a device pixel measured from the top left, as #rrggbb. */
+  pick(x, y) {
+    const { gl } = this;
+    const px = new Uint8Array(4);
+    gl.readPixels(Math.floor(x), Math.floor(this.canvas.height - 1 - y), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return `#${[...px.subarray(0, 3)].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
   }
 }

@@ -27,7 +27,7 @@ const TAU = Math.PI * 2;
 
 export const MIN_SCALE = 0.03;
 export const MAX_SCALE = 0.92;
-/** Hard limit on layers composited per pixel; matches the shader's loop. */
+/** Hard limit on layers considered per pixel; matches the shader's loop. */
 export const MAX_LAYERS = 48;
 
 export class Recursion {
@@ -87,13 +87,28 @@ export class Recursion {
     return Math.abs(x) <= this.aspect / 2 + margin && Math.abs(y) <= 0.5 + margin;
   }
 
-  /** Corners of the nested copy, in base coordinates. */
-  frameCorners() {
+  /** Corners of the copy `depth` layers in, in base coordinates. */
+  frameCorners(depth = 1) {
     const w = this.aspect / 2;
-    return [[-w, -0.5], [w, -0.5], [w, 0.5], [-w, 0.5]].map(([x, y]) => [
-      this.fx + x * this.ar - y * this.ai,
-      this.fy + x * this.ai + y * this.ar,
-    ]);
+    let corners = [[-w, -0.5], [w, -0.5], [w, 0.5], [-w, 0.5]];
+    for (let i = 0; i < depth; i++) {
+      corners = corners.map(([x, y]) => [
+        this.fx + x * this.ar - y * this.ai,
+        this.fy + x * this.ai + y * this.ar,
+      ]);
+    }
+    return corners;
+  }
+
+  /** Is the point covered by the copy `depth` layers in? */
+  inFrame(x, y, depth = 1, margin = 0) {
+    const { cx, cy, scale, angle } = this;
+    const m = scale ** -depth;
+    const c = m * Math.cos(-depth * angle);
+    const s = m * Math.sin(-depth * angle);
+    const dx = x - cx;
+    const dy = y - cy;
+    return this.contains(cx + dx * c - dy * s, cy + dx * s + dy * c, margin);
   }
 }
 
@@ -228,26 +243,45 @@ export class View {
     };
   }
 
-  /** Where a located point falls on layer k. `dist` is |u - c|. */
+  /**
+   * Where a located point falls on layer k. `scale` and `turn` describe how a
+   * small mark drawn on screen there must be scaled and rotated to match.
+   */
   onLayer(loc, k) {
-    const { cx, cy, ls, angle } = this.r;
-    const dist = Math.exp(loc.wx - k * ls);
-    const ph = loc.wy - k * angle;
-    return { x: cx + dist * Math.cos(ph), y: cy + dist * Math.sin(ph), dist };
+    const { r } = this;
+    const dist = Math.exp(loc.wx - k * r.ls);
+    const ph = loc.wy - k * r.angle;
+    return {
+      x: r.cx + dist * Math.cos(ph),
+      y: r.cy + dist * Math.sin(ph),
+      dist,
+      scale: loc.unit * dist,
+      turn: Math.atan2(r.gy, r.gx) + ph - loc.arg + Math.atan2(this.v1y, this.v1x),
+    };
   }
 
-  /**
-   * With a twist, circling the limit point leads from one layer into another,
-   * so layer numbers depend on which way round you came. This names a layer by
-   * the principal angle of its own coordinates, which any route agrees on.
-   */
-  canonicalLayer(loc, k) {
-    const ph = loc.wy - k * this.r.angle;
-    return k - Math.round(ph / TAU) * this.r.twist;
+  /** Screen position of a point of layer k: the inverse of locate + onLayer. */
+  fromLayer(x, y, k) {
+    const { cx, cy, ls, angle, gx, gy, g2 } = this.r;
+    const lx = Math.log(Math.max(1e-12, Math.hypot(x - cx, y - cy))) + k * ls;
+    const ly = Math.atan2(y - cy, x - cx) + k * angle;
+    const m = Math.exp((lx * gx + ly * gy) / g2);
+    const ph = (ly * gx - lx * gy) / g2;
+    return this.fromScene(cx + m * Math.cos(ph), cy + m * Math.sin(ph));
   }
 
   /** Deepest layer whose picture could still contain the point. */
   deepest(loc, reach = this.r.rMax) {
     return Math.floor((Math.log(reach) - loc.wx) / -this.r.ls);
+  }
+
+  /** Innermost layer that contains the point, or null. */
+  innermost(loc) {
+    const last = this.deepest(loc);
+    for (let k = last; k > last - MAX_LAYERS; k--) {
+      const p = this.onLayer(loc, k);
+      if (this.r.contains(p.x, p.y)) return k;
+    }
+    return null;
   }
 }
