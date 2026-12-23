@@ -2,6 +2,7 @@
 
 import { StrokePath } from './stroke.js';
 import { KNOB } from './transform.js';
+import { MAX_SCALE } from './recursion.js';
 
 export const STROKES = ['brush', 'eraser', 'clone', 'smudge', 'slice'];
 export const OUTLINES = ['lasso', 'box', 'ellipse'];
@@ -146,7 +147,7 @@ export class Tools {
       app.pickColor(q);
     } else if (g.kind === 'transform') {
       app.transform.drag(g.grip, app.view.toScene(...q), { free: e.shiftKey, centred: e.altKey });
-    } else if (g.kind === 'move-frame' || g.kind === 'turn-frame') {
+    } else if (g.kind === 'frame') {
       this.dragFrame(g, q, e);
     } else if (g.kind === 'lasso') {
       const [lx, ly] = g.points[g.points.length - 1];
@@ -284,37 +285,86 @@ export class Tools {
     g.globalAlpha = 1;
   }
 
+  /** Frame handles on screen: corners, sides and the turning knob. */
+  frameGrips() {
+    const corners = this.corners();
+    const mid = (i, j) => [(corners[i][0] + corners[j][0]) / 2, (corners[i][1] + corners[j][1]) / 2];
+    const top = mid(0, 1);
+    const middle = mid(0, 2);
+    const d = Math.hypot(top[0] - middle[0], top[1] - middle[1]) || 1;
+    const knob = [0, 1].map((i) => top[i] + ((top[i] - middle[i]) / d) * 28);
+    return { corners, sides: [top, mid(1, 2), mid(2, 3), mid(3, 0)], knob };
+  }
+
   frameHit(q) {
-    const corner = this.corners().findIndex((c) => Math.hypot(c[0] - q[0], c[1] - q[1]) < KNOB + 4);
-    if (corner >= 0) return { corner };
-    const z = this.app.view.toScene(...q);
-    return this.app.recursion.inFrame(...z) ? { corner: -1 } : null;
+    const near = (p) => Math.hypot(p[0] - q[0], p[1] - q[1]) < KNOB + 4;
+    const { corners, sides, knob } = this.frameGrips();
+    if (near(knob)) return { how: 'turn' };
+    const corner = corners.findIndex(near);
+    if (corner >= 0) return { how: 'size', sign: [[-1, -1], [1, -1], [1, 1], [-1, 1]][corner] };
+    const side = sides.findIndex(near);
+    if (side >= 0) return { how: 'size', sign: [[0, -1], [1, 0], [0, 1], [-1, 0]][side] };
+    return this.app.recursion.inFrame(...this.app.view.toScene(...q)) ? { how: 'move' } : null;
   }
 
   grabFrame(q) {
     const hit = this.frameHit(q);
     if (!hit) return null;
     this.app.pause();
-    const r = this.app.recursion;
-    const before = r.params();
-    if (hit.corner < 0) return { kind: 'move-frame', before, grab: this.app.view.toScene(...q) };
-    const w = r.aspect / 2;
-    return { kind: 'turn-frame', before, local: [[-w, -0.5], [w, -0.5], [w, 0.5], [-w, 0.5]][hit.corner] };
+    return { kind: 'frame', ...hit, before: this.app.recursion.params(), grab: this.app.view.toScene(...q) };
   }
 
   dragFrame(g, q, e) {
-    const [zx, zy] = this.app.view.toScene(...q);
-    const r = this.app.recursion;
-    if (g.kind === 'move-frame') {
-      r.set({ fx: g.before.fx + zx - g.grab[0], fy: g.before.fy + zy - g.grab[1] });
+    const { app } = this;
+    const r = app.recursion;
+    const { before: from, grab } = g;
+    const [zx, zy] = app.view.toScene(...q);
+    // An upright copy catches on the picture's edges, so the two can meet.
+    const reach = Math.abs(from.angle) < 0.002 ? 8 / app.view.height : 0;
+    const snap = (v, edge) => (Math.abs(Math.abs(v) - edge) < reach ? Math.sign(v) * edge : v);
+
+    if (g.how === 'move') {
+      const place = (f, half, edge) => {
+        for (const side of [-half, half]) {
+          const at = snap(f + side, edge);
+          if (at !== f + side) return at - side;
+        }
+        return f;
+      };
+      r.set({
+        fx: place(from.fx + zx - grab[0], (r.aspect * from.sx) / 2, r.aspect / 2),
+        fy: place(from.fy + zy - grab[1], from.sy / 2, 0.5),
+      });
+    } else if (g.how === 'turn') {
+      let angle = from.angle + Math.atan2(zy - from.fy, zx - from.fx) - Math.atan2(grab[1] - from.fy, grab[0] - from.fx);
+      if (e.shiftKey) angle = Math.round(angle / (Math.PI / 12)) * (Math.PI / 12);
+      r.set({ angle });
     } else {
-      const dx = zx - r.fx;
-      const dy = zy - r.fy;
-      const scale = Math.hypot(dx, dy) / Math.hypot(...g.local);
-      const angle = Math.atan2(dy, dx) - Math.atan2(g.local[1], g.local[0]);
-      r.set({ scale, angle: e.shiftKey ? g.before.angle : angle });
+      // The opposite corner or side holds still, or the middle with Alt.
+      const [ax, ay] = g.sign;
+      const c = Math.cos(from.angle);
+      const s = Math.sin(from.angle);
+      const was = [r.aspect * from.sx, from.sy];
+      const hold = e.altKey ? 0 : 1;
+      const x0 = from.fx - (hold * (ax * was[0] * c - ay * was[1] * s)) / 2;
+      const y0 = from.fy - (hold * (ax * was[0] * s + ay * was[1] * c)) / 2;
+      const free = ax === 0 || ay === 0 || e.shiftKey || !app.state.keepShape;
+      const dx = (free ? snap(zx, r.aspect / 2) : zx) - x0;
+      const dy = (free ? snap(zy, 0.5) : zy) - y0;
+      let w = ax ? (dx * c + dy * s) * ax * (2 - hold) : was[0];
+      let h = ay ? (dy * c - dx * s) * ay * (2 - hold) : was[1];
+      if (!free) {
+        const k = Math.max(0, (w * was[0] + h * was[1]) / (was[0] ** 2 + was[1] ** 2));
+        const most = Math.min(MAX_SCALE / from.sx, MAX_SCALE / from.sy);
+        w = was[0] * Math.min(k, most);
+        h = was[1] * Math.min(k, most);
+      }
+      r.set({ sx: w / r.aspect, sy: h });
+      const mx = (hold * ax * r.sx * r.aspect) / 2;
+      const my = (hold * ay * r.sy) / 2;
+      r.set({ fx: x0 + mx * c - my * s, fy: y0 + mx * s + my * c });
     }
-    this.app.syncFrame();
+    app.syncFrame();
   }
 
   // ---- guides ------------------------------------------------------------
@@ -328,7 +378,14 @@ export class Tools {
     g.setTransform(dpr, 0, 0, dpr, overlay.width / 2, overlay.height / 2);
 
     if (state.limit || state.tool === 'frame') cross(g, view.fromScene(recursion.cx, recursion.cy), INK);
-    if (state.tool === 'frame') handles(g, this.corners());
+    if (state.tool === 'frame') {
+      const { corners, sides, knob } = this.frameGrips();
+      const stem = new Path2D();
+      stem.moveTo(...sides[0]);
+      stem.lineTo(...knob);
+      outlined(g, stem, INK);
+      handles(g, corners, [...sides, knob]);
+    }
     else if (state.outline && app.doc.copy.visible) this.drawOutline(g);
     if (app.transform.active) {
       const corners = app.transform.corners(view);
@@ -376,7 +433,7 @@ export class Tools {
     if (this.spaceHeld || tool === 'pan') return 'grab';
     if (tool === 'frame') {
       const hit = this.hover && this.frameHit(this.hover);
-      return !hit ? 'grab' : hit.corner < 0 ? 'move' : 'crosshair';
+      return !hit ? 'grab' : hit.how === 'move' ? 'move' : 'crosshair';
     }
     if (tool === 'transform') {
       const grip = this.hover && this.app.transform.active && this.app.transform.grab(this.app.view, this.hover);

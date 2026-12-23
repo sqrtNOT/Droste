@@ -43,6 +43,7 @@ const app = {
     connected: true,
     sampleAll: true,
     twist: 0,
+    keepShape: true, // resize the nested copy in proportion
     speed: 0.4,
     aimCursor: false,
     feather: 0,
@@ -262,9 +263,9 @@ function editable() {
  * the limit point. A stroke then covers the same share of every layer.
  */
 function taperFrom(start) {
-  const [cx, cy] = view.fromScene(recursion.cx, recursion.cy);
-  const from = Math.max(12, Math.hypot(start[0] - cx, start[1] - cy));
-  return (x, y) => Math.min(6, Math.max(0.01, Math.hypot(x - cx, y - cy) / from));
+  const nearest = 12 / view.height; // a start right on the point has no size
+  const from = Math.max(nearest, view.spread(...start));
+  return (x, y) => Math.min(6, Math.max(0.01, view.spread(x, y) / from));
 }
 
 app.strokeJob = (tool, q) => {
@@ -489,8 +490,8 @@ function placePicture(canvas, name) {
 
 app.frameEdited = (before) => {
   const after = recursion.params();
-  const put = ({ fx, fy, scale, angle }) => {
-    recursion.set({ fx, fy, scale, angle });
+  const put = ({ fx, fy, sx, sy, angle }) => {
+    recursion.set({ fx, fy, sx, sy, angle });
     view.normalize();
     syncFrame();
   };
@@ -561,7 +562,7 @@ function setTool(tool) {
   if (tool === 'transform') startTransform();
   if (tool === 'frame') {
     setTab('nesting');
-    app.notify(`Drag inside the frame to move the copy, or a corner to resize and turn it.${state.twist ? ' The twist is paused while you do.' : ''}`, 6);
+    app.notify(`Drag the frame to move the copy, a corner to resize it, a side to stretch it, or the knob to turn it.${state.twist ? ' The twist is paused while you do.' : ''}`, 6);
   } else if (tool !== 'pan') {
     setTab('paint');
   }
@@ -581,6 +582,7 @@ function applyTwist() {
   const twist = flat ? 0 : state.twist;
   if (recursion.twist !== twist) {
     recursion.set({ twist });
+    view.square();
     view.normalize();
   }
 }
@@ -667,8 +669,17 @@ bind('twist', () => state.twist, (v) => {
   applyTwist();
 }, (v) => (v === 0 ? 'Off' : signed(v)));
 
+/** Set one side of the copy, taking the other along if they are linked. */
+function sizeCopy(side, other, value) {
+  const both = state.keepShape ? { [other]: (recursion[other] * value) / recursion[side] } : null;
+  recursion.set({ [side]: value, ...both });
+  syncFrame();
+}
+
+bindState('keep-shape', 'keepShape');
 const frameControls = [
-  bind('scale', () => recursion.scale * 100, (v) => recursion.set({ scale: v / 100 }), (v) => `${v.toFixed(0)}%`),
+  bind('wide', () => recursion.sx * 100, (v) => sizeCopy('sx', 'sy', v / 100), (v) => `${v.toFixed(0)}%`),
+  bind('tall', () => recursion.sy * 100, (v) => sizeCopy('sy', 'sx', v / 100), (v) => `${v.toFixed(0)}%`),
   bind('angle', () => recursion.angle * DEG, (v) => recursion.set({ angle: v / DEG }), (v) => `${v.toFixed(1)}°`),
   bind('fx', () => (recursion.fx / recursion.aspect) * 100, (v) => recursion.set({ fx: (v / 100) * recursion.aspect }), (v) => `${signed(v)}%`),
   bind('fy', () => recursion.fy * 100, (v) => recursion.set({ fy: v / 100 }), (v) => `${signed(v)}%`),
@@ -679,18 +690,14 @@ app.syncFrame = syncFrame;
 /** Make a whole slider drag one undo step, from the value it started at. */
 function asOneStep(id, read, record) {
   let from = null;
-  let known;
-  const note = () => { known = read(); };
-  $(id).addEventListener('focus', note);
-  $(id).addEventListener('pointerdown', note);
-  $(id).addEventListener('input', () => { from ??= { value: known }; });
+  // Capturing, so this reads the old value before the slider's own handler.
+  $(id).addEventListener('input', () => { from ??= { value: read() }; }, true);
   $(id).addEventListener('change', () => {
     if (from) record(from.value);
     from = null;
-    note();
   });
 }
-for (const id of ['scale', 'angle', 'fx', 'fy']) asOneStep(id, () => recursion.params(), app.frameEdited);
+for (const id of ['wide', 'tall', 'angle', 'fx', 'fy']) asOneStep(id, () => recursion.params(), app.frameEdited);
 
 $('sheet-blend').append(...BLENDS.map(([value, name]) => new Option(name, value)));
 bind('sheet-opacity', () => doc.active.opacity, (v) => {
@@ -1044,22 +1051,24 @@ async function newDocument() {
   scheduleAutosave();
 }
 
+const FRAME = ['fx', 'fy', 'sx', 'sy', 'angle'];
 const SAVED = ['twist', 'speed', 'feather', 'outline', 'background', 'color', 'other'];
 
 const packProject = () => files.pack(doc, {
-  frame: { fx: recursion.fx, fy: recursion.fy, scale: recursion.scale, angle: recursion.angle },
+  frame: Object.fromEntries(FRAME.map((k) => [k, recursion[k]])),
   settings: Object.fromEntries(SAVED.map((k) => [k, state[k]])),
 });
 
 async function openPacked(project) {
-  const f = project?.frame;
+  // Copies could not be stretched at first, and had a single scale.
+  const { scale, ...f } = { sx: project?.frame?.scale, sy: project?.frame?.scale, ...project?.frame };
   const { width, height, sheets } = await files.unpack(project, () => {
     const flat = new Recursion({ aspect: 4 / 3, ...DEMO_FRAME });
     const { scene, front } = paintDemo(flat);
     scene.getContext('2d').drawImage(front, 0, 0);
     return scene;
   });
-  if (!f || ![f.fx, f.fy, f.scale, f.angle].every(Number.isFinite)) {
+  if (!FRAME.every((k) => Number.isFinite(f[k]))) {
     throw new Error('This project is damaged and cannot be opened.');
   }
   for (const key of SAVED) {
@@ -1068,7 +1077,7 @@ async function openPacked(project) {
     if (typeof value === 'string' && !/^#[0-9a-f]{6}$/i.test(value)) continue;
     state[key] = value;
   }
-  openDocument(width, height, sheets, { fx: f.fx, fy: f.fy, scale: f.scale, angle: f.angle }, false);
+  openDocument(width, height, sheets, Object.fromEntries(FRAME.map((k) => [k, f[k]])), false);
   setColor(state.color);
 }
 
@@ -1147,7 +1156,7 @@ async function saveLoop() {
   const speed = Math.abs(state.speed) < 0.05 ? 0.4 : state.speed;
   const seconds = 1 / Math.abs(speed);
   const button = $('save-loop');
-  const was = { v0x: view.v0x, v0y: view.v0y, v1x: view.v1x, v1y: view.v1y, layer: view.layer };
+  const was = { v0x: view.v0x, v0y: view.v0y, m: view.m, layer: view.layer };
   app.pause();
   app.recording = true;
   button.setAttribute('aria-busy', 'true');

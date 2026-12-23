@@ -38,16 +38,17 @@ export function addresses(view, loc, { aim, layer, reach = 1, radius, texel }) {
   }
 
   const { r } = view;
-  const share = radius * loc.unit;
-  const extent = share < 0.9 ? r.rMax / (1 - share) : Infinity;
-  let k = view.deepest(loc, Math.min(extent, MAX_SHARE / share));
-  for (let n = 0; n < MAX_LAYERS; n++, k--) {
+  let k = view.deepest(loc, view.share(loc, radius));
+  for (let n = 0; n < MAX_LAYERS * 2; n++, k--) {
     const p = view.onLayer(loc, k);
-    const size = p.scale * radius;
-    if (size < texel * 0.3) break;
-    // Once a mark is hidden behind the copy, it is on all larger layers too.
-    if (reach < REACH_ALL && r.inFrame(p.x, p.y, reach, -size / r.scale ** reach)) break;
-    if (r.contains(p.x, p.y, size)) out.push({ k, ...p });
+    if (p.scale * radius < texel * 0.3) break;
+    if (Math.max(p.ex, p.ey) * radius > MAX_SHARE) continue;
+    if (reach < REACH_ALL) {
+      // Once the copy hides a whole mark, it does so on all larger layers too.
+      const inner = view.onLayer(loc, k + reach);
+      if (r.contains(inner.x, inner.y, -inner.ex * radius, -inner.ey * radius)) break;
+    }
+    if (r.contains(p.x, p.y, p.ex * radius, p.ey * radius)) out.push({ k, ...p });
   }
   return out;
 }

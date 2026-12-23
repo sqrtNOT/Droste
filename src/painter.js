@@ -10,6 +10,10 @@
 import { copyCanvas, makeCanvas, union, within } from './document.js';
 import { drawDab, getTip } from './brushes.js';
 import { REACH_ALL, addresses } from './reach.js';
+import { norm, times } from './flow.js';
+
+/** Brush tips are square images, so a turned one reaches past its radius. */
+const CORNER = Math.SQRT2;
 
 export class Painter {
   constructor(doc) {
@@ -50,39 +54,44 @@ export class Painter {
       for (const mark of marks) {
         const [x, y] = doc.toPixel(mark.x, mark.y);
         const size = dab.size * mark.scale * doc.h;
-        const reach = size / 2 + 2;
-        const rect = doc.clipRect({ x: x - reach, y: y - reach, w: reach * 2, h: reach * 2 });
+        const rx = (dab.size / 2) * mark.ex * doc.h * CORNER + 2;
+        const ry = (dab.size / 2) * mark.ey * doc.h * CORNER + 2;
+        const rect = doc.clipRect({ x: x - rx, y: y - ry, w: rx * 2, h: ry * 2 });
         if (!rect && job.kind !== 'smudge') continue;
-        this.draw(x, y, size, dab.angle + mark.turn, dab, mark.k);
+        // A round brush on screen is an ellipse on a stretched layer.
+        this.draw(x, y, size, times(mark.m, 1 / mark.scale), dab, mark.k);
         if (rect) job.fresh = union(job.fresh, rect);
       }
     }
   }
 
-  draw(x, y, size, angle, dab, layer) {
+  /** `shape` turns and stretches the dab without changing its area. */
+  draw(x, y, size, shape, dab, layer) {
     const { job, target: g } = this;
     if (job.kind === 'smudge') {
       const from = job.trail.get(layer);
       job.trail.set(layer, { x, y });
       if (!from) return;
-      const patch = this.lift(job.work, from.x, from.y, x, y, size, angle, true);
+      const patch = this.lift(job.work, from.x, from.y, x, y, size, shape, dab, true);
       g.globalAlpha = Math.min(0.98, job.brush.opacity * dab.alpha);
       g.drawImage(patch, 0, 0, patch.side, patch.side, x - patch.side / 2, y - patch.side / 2, patch.side, patch.side);
       g.globalAlpha = 1;
     } else if (job.kind === 'clone') {
       job.offset ??= { x: job.source.x - x, y: job.source.y - y };
-      const patch = this.lift(job.source.canvas, x + job.offset.x, y + job.offset.y, x, y, size, angle, false);
+      const patch = this.lift(job.source.canvas, x + job.offset.x, y + job.offset.y, x, y, size, shape, dab, false);
       g.globalAlpha = dab.alpha;
       g.drawImage(patch, 0, 0, patch.side, patch.side, x - patch.side / 2, y - patch.side / 2, patch.side, patch.side);
       g.globalAlpha = 1;
     } else {
-      drawDab(g, job.brush, x, y, size, angle, dab.alpha, job.color, dab.tone);
+      g.setTransform(shape[0], shape[2], shape[1], shape[3], x, y);
+      drawDab(g, job.brush, 0, 0, size, dab.angle, dab.alpha, job.color, dab.tone);
+      g.resetTransform();
     }
   }
 
   /** Pick up a tip-shaped piece of `source` centred on (sx, sy). */
-  lift(source, sx, sy, x, y, size, angle, respectSelection) {
-    const side = Math.ceil(size) + 4;
+  lift(source, sx, sy, x, y, size, shape, dab, respectSelection) {
+    const side = Math.ceil(size * CORNER * norm(shape)) + 4;
     let n = this.patch.width;
     while (n < side) n *= 2;
     if (n !== this.patch.width) this.patch = makeCanvas(n, n);
@@ -95,8 +104,8 @@ export class Painter {
     g.drawImage(source, side / 2 - sx, side / 2 - sy);
     g.globalCompositeOperation = 'destination-in';
     if (respectSelection && this.doc.selection) g.drawImage(this.doc.selection, side / 2 - x, side / 2 - y);
-    g.translate(side / 2, side / 2);
-    g.rotate(angle);
+    g.transform(shape[0], shape[2], shape[1], shape[3], side / 2, side / 2);
+    g.rotate(dab.angle);
     g.drawImage(getTip(this.job.brush, size), -size / 2, -size / 2, size, size);
     g.restore();
     this.patch.side = side;

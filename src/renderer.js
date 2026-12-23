@@ -1,10 +1,11 @@
 /**
  * Draws the nested picture with one fragment shader pass. No layer is ever
- * drawn as geometry: each pixel works out its own address in log space, then
- * composites the layers that contain it, from the innermost outward.
+ * drawn as geometry: each pixel works out which layers it falls on, then
+ * composites them from the innermost outward.
  */
 
 import { MAX_LAYERS } from './recursion.js';
+import { times } from './flow.js';
 
 const VERTEX = `#version 300 es
 void main() {
@@ -17,12 +18,29 @@ precision highp int;
 
 uniform vec2 uSize;
 uniform vec2 uOrigin;    // view centre, relative to the limit point
-uniform vec2 uStep;      // scene units per device pixel, with rotation
+uniform mat2 uStep;      // scene units per device pixel
 uniform vec2 uLimit;
-uniform vec2 uGamma;
-uniform vec2 uLogA;
+uniform vec2 uGapLow;    // from the limit point to the left and top edges
+uniform vec2 uGapHigh;   // and to the right and bottom ones
 uniform float uAspect;
-uniform float uReach;    // farthest picture corner from the limit point
+// The nesting matrix is uSign * exp(uRate + uSpiral); see flow.js.
+uniform mat2 uNest;
+uniform mat2 uSpiral;
+uniform float uSpiral2;  // uSpiral squared is this multiple of the identity
+uniform float uRate;
+uniform float uSign;
+uniform vec3 uForm;      // xx, xy, yy of the form that measures depth
+uniform float uLoss;
+uniform float uStride;   // longest safe search step, in layers
+uniform mat2 uCircle;
+uniform float uLogRadius;
+uniform bool uStretched;
+// Escher twist.
+uniform bool uTwisted;
+uniform vec2 uGamma;
+uniform float uSpin;
+uniform float uHalfTurn;
+
 uniform int uLayers;
 uniform float uFirst;    // largest layer that exists
 uniform float uLayerBase;
@@ -38,12 +56,55 @@ uniform sampler2D uSelection;
 out vec4 color;
 
 vec2 mul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
-vec2 expc(vec2 w) { return exp(w.x) * vec2(cos(w.y), sin(w.y)); }
+mat2 complex(vec2 a) { return mat2(a.x, a.y, -a.y, a.x); }
 
-// Distance inside the picture's edge; negative outside.
-float inset(vec2 u) {
-  vec2 d = vec2(uAspect * 0.5, 0.5) - abs(u);
-  return min(d.x, d.y);
+// The nesting taken t layers deep, for any real t.
+mat2 nest(float t) {
+  float c, s;
+  if (uSpiral2 > 1e-12) {
+    float q = sqrt(uSpiral2);
+    float up = exp(min((uRate + q) * t, 80.0));
+    float down = exp(min((uRate - q) * t, 80.0));
+    c = 0.5 * (up + down);
+    s = 0.5 * (up - down) / q;
+  } else {
+    float m = exp(min(uRate * t, 80.0));
+    float q = sqrt(-uSpiral2);
+    c = m * cos(q * t);
+    s = q > 1e-5 ? m * sin(q * t) / q : m * t;
+  }
+  return mat2(c) + s * uSpiral;
+}
+
+float parity(float k) { return uSign < 0.0 && mod(k, 2.0) > 0.5 ? -1.0 : 1.0; }
+
+// How many layers in a point lies. The picture touches no deeper layer there.
+float depthOf(vec2 d) {
+  if (!uStretched) return (log(length(d)) - uLogRadius) / uRate;
+  float t = 0.0;
+  for (int i = 0; i < 16; i++) {
+    vec2 v = nest(-t) * d;
+    float s = uForm.x * v.x * v.x + 2.0 * uForm.y * v.x * v.y + uForm.z * v.y * v.y;
+    float jump = clamp(-log(s) * s / (uLoss * dot(v, v)), -uStride, uStride);
+    t += jump;
+    if (abs(jump) < 1e-3) break;
+  }
+  return t;
+}
+
+// How far inside the picture a point is, blurred over one pixel: 0 to 1.
+// Distances are taken from the limit point, which may lie on the very edge.
+// There, going through picture coordinates would round them all to nothing.
+float cover(vec2 rel, vec2 px, float soft) {
+  vec2 inside = min(uGapLow + rel, uGapHigh - rel);
+  vec2 e = clamp((inside + 0.5 * px) / (px + soft), 0.0, 1.0);
+  return min(e.x, e.y);
+}
+
+vec4 sheet(sampler2D image, vec2 uv, mat2 d, float lod) {
+  if (!uStretched) return textureLod(image, uv, lod);
+  vec2 k = vec2(0.8 / uAspect, 0.8);
+  return textureGrad(image, uv, d[0] * k, d[1] * k);
 }
 
 vec4 tinted(vec4 c, float k) {
@@ -53,20 +114,37 @@ vec4 tinted(vec4 c, float k) {
 
 vec4 over(vec4 top, vec4 under) { return top + (1.0 - top.a) * under; }
 
-float chosen(vec2 u, vec2 d) {
-  return step(0.5, textureLod(uSelection, vec2((u.x + d.x) / uAspect + 0.5, u.y + d.y + 0.5), 0.0).a);
+float chosen(vec2 u) {
+  return step(0.5, textureLod(uSelection, vec2(u.x / uAspect + 0.5, u.y + 0.5), 0.0).a);
 }
 
 void main() {
   vec2 q = vec2(gl_FragCoord.x - 0.5 * uSize.x, 0.5 * uSize.y - gl_FragCoord.y);
-  vec2 d = uOrigin + mul(uStep, q);
-  float r = length(d);
+  vec2 z = uOrigin + uStep * q;
+  float r = length(z);
   if (r < 1e-18) { color = vec4(uBackground, 1.0); return; }
 
-  vec2 w = mul(uGamma, vec2(log(r), atan(d.y, d.x)));
-  float unit = length(uGamma) * length(uStep) / r;  // pixel size per |u - c|
-
-  float last = max(floor((log(uReach) - w.x) / -uLogA.x), uFirst);
+  // Address on the innermost layer that could show here: the point relative
+  // to the limit point, and how it moves per pixel.
+  vec2 rel;
+  mat2 d;
+  float last;
+  if (uTwisted) {
+    vec2 w = mul(uGamma, vec2(log(r), atan(z.y, z.x)));
+    float t = (w.x - uLogRadius) / uRate;
+    last = max(floor(t), uFirst);
+    float phi = w.y - uSpin * t - uHalfTurn * last;
+    mat2 e = nest(t - last) * uCircle;
+    rel = e * vec2(cos(phi), sin(phi));
+    vec2 across = e * vec2(-sin(phi), cos(phi));
+    vec2 along = (uRate * rel + uSpiral * rel - uSpin * across) / uRate;
+    d = mat2(along, across) * complex(mul(uGamma, vec2(z.x, -z.y) / (r * r))) * uStep;
+  } else {
+    last = max(floor(depthOf(z)), uFirst);
+    mat2 e = parity(last) * nest(-last);
+    rel = e * z;
+    d = e * uStep;
+  }
   float first = max(last - float(uLayers) + 1.0, uFirst);
 
   // Innermost layer first. Each step lays the picture so far into the frame of
@@ -74,37 +152,36 @@ void main() {
   vec4 sum = vec4(0.0);
   float edge = 0.0;
   float ants = 0.0;
+  float rim = 1.0;
   float k = last;
   for (int i = 0; i < ${MAX_LAYERS}; i++) {
     if (k < first) break;
-    vec2 rel = expc(w - k * uLogA);
     vec2 u = uLimit + rel;
-    float px = unit * length(rel);
+    vec2 px = vec2(length(vec2(d[0].x, d[1].x)), length(vec2(d[0].y, d[1].y)));
     vec2 uv = vec2(u.x / uAspect + 0.5, u.y + 0.5);
-    float lod = max(0.0, log2(px * uHeight) - 0.35);
+    float lod = max(0.0, log2(px.y * uHeight) - 0.35);
 
     // The copy built so far, clipped to its own rectangle.
     sum *= edge * uCopy;
     ants *= edge;
-    if (sum.a < 0.999) sum = over(sum, tinted(textureLod(uBack, uv, lod), k + uLayerBase));
-    vec4 front = textureLod(uFront, uv, lod);
+    if (sum.a < 0.999) sum = over(sum, tinted(sheet(uBack, uv, d, lod), k + uLayerBase));
+    vec4 front = sheet(uFront, uv, d, lod);
     if (front.a > 0.0) sum = over(tinted(front, k + uLayerBase), sum);
 
     // The mark is drawn just inside the edge, a pixel and a half wide.
-    if (uAnts >= 0.0 && px * uHeight < 14.0 && inset(u) > 0.0) {
-      float s = 1.5 * px;
-      float n = chosen(u, vec2(s, 0.0)) + chosen(u, vec2(-s, 0.0)) + chosen(u, vec2(0.0, s)) + chosen(u, vec2(0.0, -s));
-      if (chosen(u, vec2(0.0)) > 0.5 && n < 3.5) ants = 1.0;
+    if (uAnts >= 0.0 && max(px.x, px.y) * uHeight < 14.0 && cover(rel, px * 0.001, 0.0) > 0.5) {
+      vec2 s = 1.5 * px;
+      float n = chosen(u + vec2(s.x, 0.0)) + chosen(u - vec2(s.x, 0.0)) + chosen(u + vec2(0.0, s.y)) + chosen(u - vec2(0.0, s.y));
+      if (chosen(u) > 0.5 && n < 3.5) ants = 1.0;
     }
 
-    edge = clamp((inset(u) + 0.5 * px) / (px + uFeather), 0.0, 1.0);
+    edge = cover(rel, px, uFeather);
+    rim = cover(rel, px, 0.0);
+    rel = uNest * rel;
+    d = uNest * d;
     k -= 1.0;
   }
-  // The outermost picture ends at a clean edge of its own.
-  if (uFirst > -1e8 && first == uFirst) {
-    vec2 rel = expc(w - uFirst * uLogA);
-    sum *= clamp(inset(uLimit + rel) / (unit * length(rel)) + 0.5, 0.0, 1.0);
-  }
+  sum *= rim; // the outermost picture ends at a clean edge of its own
 
   vec3 rgb = sum.rgb + (1.0 - sum.a) * uBackground;
   if (ants > 0.5) {
@@ -154,6 +231,15 @@ export class Renderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     });
+    const sharp = gl.getExtension('EXT_texture_filter_anisotropic');
+    if (sharp) {
+      // Keeps layers that are squeezed much more one way than the other crisp.
+      const most = Math.min(8, gl.getParameter(sharp.MAX_TEXTURE_MAX_ANISOTROPY_EXT));
+      for (const slot of [0, 1]) {
+        gl.activeTexture(gl.TEXTURE0 + slot);
+        gl.texParameterf(gl.TEXTURE_2D, sharp.TEXTURE_MAX_ANISOTROPY_EXT, most);
+      }
+    }
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     this.size = null;
   }
@@ -196,12 +282,30 @@ export class Renderer {
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.uniform2f(at.uSize, canvas.width, canvas.height);
     gl.uniform2f(at.uOrigin, view.v0x - r.cx, view.v0y - r.cy);
-    gl.uniform2f(at.uStep, view.v1x / dpr, view.v1y / dpr);
+    // GLSL matrices are listed by column.
+    const matrix = (where, [a, b, c, d]) => gl.uniformMatrix2fv(where, false, [a, c, b, d]);
+    const { flow } = r;
+    matrix(at.uStep, times(view.m, 1 / dpr));
+    matrix(at.uNest, r.a);
+    matrix(at.uSpiral, flow.n);
+    matrix(at.uCircle, flow.circle);
+    gl.uniform1f(at.uSpiral2, flow.n2);
+    gl.uniform1f(at.uRate, flow.rate);
+    gl.uniform1f(at.uSign, flow.sign);
+    gl.uniform3f(at.uForm, flow.g[0], flow.g[1], flow.g[3]);
+    gl.uniform1f(at.uLoss, flow.loss);
+    gl.uniform1f(at.uStride, 20 / flow.fastest);
+    gl.uniform1f(at.uLogRadius, Math.log(flow.radius));
+    gl.uniform1i(at.uStretched, r.stretched);
+    gl.uniform1i(at.uTwisted, r.twist !== 0);
     gl.uniform2f(at.uLimit, r.cx, r.cy);
+    const gap = (d) => (Math.abs(d) < 1e-9 ? 0 : d);
+    gl.uniform2f(at.uGapLow, gap(r.aspect / 2 + r.cx), gap(0.5 + r.cy));
+    gl.uniform2f(at.uGapHigh, gap(r.aspect / 2 - r.cx), gap(0.5 - r.cy));
     gl.uniform2f(at.uGamma, r.gx, r.gy);
-    gl.uniform2f(at.uLogA, r.ls, r.angle);
+    gl.uniform1f(at.uSpin, flow.spin);
+    gl.uniform1f(at.uHalfTurn, flow.halfTurn);
     gl.uniform1f(at.uAspect, r.aspect);
-    gl.uniform1f(at.uReach, r.rMax);
     gl.uniform1i(at.uLayers, Math.min(MAX_LAYERS, r.slack + 7));
     gl.uniform1f(at.uFirst, doc.closed ? 0 : -1e9);
     gl.uniform1f(at.uLayerBase, view.layer % 100);

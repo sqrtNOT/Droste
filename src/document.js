@@ -138,17 +138,11 @@ export class Doc {
    * limit sits two pixels under the copy, so its soft edge never shows.
    */
   clipToOutside(g, depth = 1) {
-    const corners = this.r.frameCorners(depth).map(([x, y]) => this.toPixel(x, y));
-    const mx = (corners[0][0] + corners[2][0]) / 2;
-    const my = (corners[0][1] + corners[2][1]) / 2;
-    const side = Math.min(this.w, this.h) * this.r.scale ** depth;
-    const k = Math.max(0, 1 - 4 / side);
     g.beginPath();
     g.rect(0, 0, this.w, this.h);
-    corners.forEach(([x, y], i) => {
-      const p = [mx + (x - mx) * k, my + (y - my) * k];
-      if (i) g.lineTo(...p);
-      else g.moveTo(...p);
+    this.r.frameCorners(depth, 2 / this.h).forEach((p, i) => {
+      if (i) g.lineTo(...this.toPixel(...p));
+      else g.moveTo(...this.toPixel(...p));
     });
     g.closePath();
     g.clip('evenodd');

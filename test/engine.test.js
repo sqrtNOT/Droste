@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Recursion, View } from '../src/recursion.js';
+import { Flow, apply, mul, rotation } from '../src/flow.js';
 import { REACH_ALL, addresses, outlineOnLayers } from '../src/reach.js';
 import { StrokePath } from '../src/stroke.js';
 import { matchArea, opaqueBox } from '../src/pixels.js';
@@ -24,13 +25,24 @@ function look(view, qx, qy) {
 
 test('the limit point is fixed by the nesting transform', () => {
   const { r } = setup();
-  close(r.fx + r.ar * r.cx - r.ai * r.cy, r.cx);
-  close(r.fy + r.ai * r.cx + r.ar * r.cy, r.cy);
+  const [x, y] = apply(r.a, r.cx, r.cy);
+  close(r.fx + x, r.cx);
+  close(r.fy + y, r.cy);
 });
 
-for (const twist of [0, 1, -2]) {
-  test(`travelling one layer shows the same picture (twist ${twist})`, () => {
-    const { view } = setup({ twist });
+const SHAPES = {
+  square: {},
+  wide: { sx: 0.7, sy: 0.3 },
+  'tall and turned': { sx: 0.25, sy: 0.6, angle: 0.9 },
+  'upside down': { sx: 0.5, sy: 0.35, angle: 3.1 },
+};
+const CASES = Object.entries(SHAPES).flatMap(([shape, params]) => (
+  [0, 1, -2].map((twist) => [`${shape}, twist ${twist}`, { ...params, twist }])
+));
+
+for (const [name, params] of CASES) {
+  test(`travelling one layer shows the same picture (${name})`, () => {
+    const { view } = setup(params);
     const points = [[-210, 130], [300, -200], [40, 25], [-5, -90]];
     const before = points.map(([x, y]) => look(view, x, y));
     const { depth } = view;
@@ -43,8 +55,8 @@ for (const twist of [0, 1, -2]) {
     });
   });
 
-  test(`thousands of layers of zoom stay finite and reversible (twist ${twist})`, () => {
-    const { view } = setup({ twist });
+  test(`thousands of layers of zoom stay finite and reversible (${name})`, () => {
+    const { view } = setup(params);
     const before = look(view, 120, 80);
     for (let i = 0; i < 5000; i++) view.travel(0.7);
     assert.ok(view.depth > 3400);
@@ -54,26 +66,73 @@ for (const twist of [0, 1, -2]) {
     close(after.y, before.y, 1e-4);
   });
 
-  test(`scale and turn match the actual mapping (twist ${twist})`, () => {
-    const { view } = setup({ twist });
+  test(`the local map of a mark matches the actual mapping (${name})`, () => {
+    const { view } = setup(params);
     view.zoomAbout(0.1, 0.1, 1.3, 0.5);
     const loc = view.locate(-140, 90);
-    const p = view.onLayer(loc, 0);
+    const p = view.onLayer(loc, 1);
     const h = 0.01;
-    const q = view.onLayer(view.locate(-140 + h, 90, loc.arg), 0);
-    close(Math.hypot(q.x - p.x, q.y - p.y) / h, p.scale, 1e-6);
-    const turn = Math.atan2(q.y - p.y, q.x - p.x) - p.turn;
-    close(Math.cos(turn), 1, 1e-6);
+    [[h, 0], [0, h]].forEach(([dx, dy], i) => {
+      const a = view.onLayer(view.locate(-140 + dx, 90 + dy, loc.arg), 1);
+      const b = view.onLayer(view.locate(-140 - dx, 90 - dy, loc.arg), 1);
+      close((a.x - b.x) / (2 * h), p.m[i], 1e-7);
+      close((a.y - b.y) / (2 * h), p.m[2 + i], 1e-7);
+    });
+  });
+
+  test(`a layer point maps back to where it was seen (${name})`, () => {
+    const { view } = setup(params);
+    const loc = view.locate(-120, 60);
+    const k = view.innermost(loc);
+    const p = view.onLayer(loc, k);
+    const [qx, qy] = view.fromLayer(p.x, p.y, k);
+    const there = view.locate(qx, qy);
+    // With a twist, the same point is also seen a whole turn away.
+    const q = view.onLayer(there, k + (params.twist ? Math.round(there.t - loc.t) : 0));
+    close(q.x, p.x, 1e-6);
+    close(q.y, p.y, 1e-6);
+    if (!params.twist) {
+      close(qx, -120);
+      close(qy, 60);
+    }
   });
 }
 
-test('a layer point maps back to where it was seen', () => {
-  const { view } = setup();
-  const loc = view.locate(-120, 60);
-  const p = view.onLayer(loc, 2);
-  const [qx, qy] = view.fromLayer(p.x, p.y, 2);
-  close(qx, -120);
-  close(qy, 60);
+test('halfway to a stretched copy, the view is stretched halfway', () => {
+  const { r, view } = setup({ sx: 0.64, sy: 0.25, angle: 0, fx: 0, fy: 0 });
+  const box = (k) => {
+    const [a, , c] = r.frameCorners(k).map((p) => view.fromScene(...p));
+    return [c[0] - a[0], c[1] - a[1]];
+  };
+  const [w, h] = box(0);
+  view.travel(0.5);
+  close(box(0)[0], w / 0.8);
+  close(box(0)[1], h / 0.5);
+  view.travel(0.5);
+  // One layer in, the copy's edges are where the picture's edges were.
+  close(box(0)[0], w);
+  close(box(0)[1], h);
+  close(view.depth, 1);
+  view.zoomAbout(0.1, 0.05, 1 / r.scale);
+  close(box(0)[0], w);
+  close(box(0)[1], h);
+});
+
+test('continuous powers meet the matrix they came from', () => {
+  for (const [sx, sy, angle] of [[0.5, 0.5, 0], [0.5, 0.5, 2.5], [0.9, 0.1, 0.3], [0.4, 0.6, 1.4], [0.5, 0.45, 3.0], [0.5, 0.3, -3.1], [0.5, 0.5, Math.PI]]) {
+    const a = mul(rotation(angle), [sx, 0, 0, sy]);
+    const flow = new Flow(a, angle);
+    flow.power(1).forEach((v, i) => close(v, a[i], 1e-9));
+    mul(flow.power(-3), flow.power(3)).forEach((v, i) => close(v, [1, 0, 0, 1][i], 1e-9));
+    const [x, y] = apply(flow.exp(4.3), ...apply(flow.circle, Math.cos(1), Math.sin(1)));
+    close(flow.time(x, y), 4.3, 1e-7);
+  }
+});
+
+test('a copy that shares an edge with the picture has its limit on that edge', () => {
+  const r = new Recursion({ aspect: 1.5, sx: 0.6, sy: 0.4, angle: 0, fx: -0.3, fy: 0.1 });
+  close(r.cx, -0.75);
+  assert.ok(r.contains(r.cx, r.cy));
 });
 
 test('the twist joins up across the angle branch cut', () => {
