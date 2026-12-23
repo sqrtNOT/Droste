@@ -54,10 +54,7 @@ export class SheetsPanel {
     pick.title = sheet.kind === 'copy' ? 'Sheets above this sit in front of the nested copy' : 'Double-click to rename';
     pick.setAttribute('aria-pressed', sheet === doc.active);
     pick.onclick = () => handlers.select(sheet, false);
-    if (sheet.kind === 'paint') {
-      pick.ondblclick = () => this.rename(li, pick, sheet);
-      pick.onkeydown = (e) => { if (e.key === 'F2') this.rename(li, pick, sheet); };
-    }
+    if (sheet.kind === 'paint') pick.ondblclick = () => this.rename(li, pick, sheet);
     li.append(pick);
 
     li.ondragstart = (e) => {
@@ -110,6 +107,12 @@ export class SheetsPanel {
     button.append(c);
     button.onclick = () => handlers.select(sheet, isMask);
     return button;
+  }
+
+  renameActive() {
+    const { active } = this.doc;
+    const li = this.list.querySelector(`li[data-id="${active.id}"]`);
+    if (active.kind === 'paint') this.rename(li, li.querySelector('.pick'), active);
   }
 
   rename(li, pick, sheet) {

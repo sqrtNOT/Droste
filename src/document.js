@@ -63,6 +63,11 @@ export function within(g, rect, draw) {
   g.restore();
 }
 
+/** Sizes used in looking for paint that hides the copy; see `crowding`. */
+const GRID = 24;
+const TILE = 32;
+const DEPTHS = 8;
+
 let nextId = 1;
 
 export function makeSheet(w, h, props = {}) {
@@ -89,7 +94,6 @@ export class Doc {
     this.r = recursion;
     this.history = history;
     this.live = new Map();
-    this.revision = 0;
     this.load(4, 3, [makeCopySheet()]);
   }
 
@@ -196,7 +200,7 @@ export class Doc {
       });
     }
     this.stale = union(this.stale, rect);
-    if (this.live.size === 0) this.revision += 1;
+    this.frontChanged = true;
   }
 
   /** Everything flattened into one new canvas, without the nested copy. */
@@ -206,22 +210,73 @@ export class Doc {
     return c;
   }
 
+  /** True when nesting stops at the current picture: the copy is hidden. */
+  get single() {
+    return !this.copy.visible;
+  }
+
+  /** The pixel holding the limit point. */
+  get centre() {
+    const [x, y] = this.toPixel(this.r.cx, this.r.cy);
+    const inside = (v, size) => Math.min(size - 1, Math.max(0, Math.floor(v)));
+    return [inside(x, this.w), inside(y, this.h)];
+  }
+
   /**
-   * True when nesting has to stop at the current picture: the copy is hidden,
-   * or something in front covers the limit point, so the endless larger
-   * pictures would hide everything else.
+   * How far paint in front has to give way as the view passes through it, from
+   * 0 to 1. The larger pictures stack theirs in front of this one, and if that
+   * would hide much of it they flood the view. A thing or two hanging over the
+   * edge of the copy can stay as it is.
    */
-  get closed() {
-    // Reading a pixel back is slow, so a stroke in progress keeps the old answer.
-    const key = `${this.r.cx},${this.r.cy},${this.copy.visible},${this.revision}`;
-    if (this.closedKey !== key) {
-      this.closedKey = key;
-      const [x, y] = this.toPixel(this.r.cx, this.r.cy);
-      this.closedCache = !this.copy.visible
-        || !this.r.contains(this.r.cx, this.r.cy)
-        || this.alphaAt(this.front, x, y) > 140;
+  get crowding() {
+    const { r } = this;
+    const key = `${r.cx},${r.cy},${r.a},${r.tilt}`;
+    const moved = this.copyKey !== key;
+    if (moved) {
+      this.copyKey = key;
+      this.markCopies();
     }
-    return this.closedCache;
+    if (moved || this.frontChanged) {
+      this.frontChanged = false;
+      const t = Math.min(1, Math.max(0, (this.hiddenShare() - 0.15) / 0.25));
+      this.crowdingCache = this.alphaAt(this.front, ...this.centre) > 2 ? 1 : t * t * (3 - 2 * t);
+    }
+    return this.crowdingCache;
+  }
+
+  /**
+   * What a picture j layers further out puts in front of this one is its paint
+   * over the copy j layers in. So take a grid of points on the picture and find
+   * where each lies on those copies. A small canvas has one tile per copy.
+   */
+  markCopies() {
+    const { r } = this;
+    this.small ??= makeCanvas(TILE, TILE * DEPTHS);
+    const stride = Math.max(1, Math.round(0.45 / -r.ls));
+    this.copies = Array.from({ length: DEPTHS }, (_, i) => {
+      const points = r.gridOnCopy(1 + i * stride, GRID).map(([x, y]) => this.toPixel(x, y));
+      const [x0, y0] = [0, 1].map((a) => Math.min(...points.map((p) => p[a])));
+      const w = Math.max(...points.map((p) => p[0])) - x0;
+      const h = Math.max(...points.map((p) => p[1])) - y0;
+      const spot = (v, from, size) => Math.min(TILE - 1, Math.floor(((v - from) / size) * TILE));
+      return {
+        rect: [x0, y0, w, h],
+        at: points.map(([x, y]) => ((i * TILE + spot(y, y0, h)) * TILE + spot(x, x0, w)) * 4 + 3),
+      };
+    }).filter(({ rect }) => Math.min(rect[2], rect[3]) > 0.5);
+  }
+
+  /** Share of the picture hidden behind the paint of all the larger ones. */
+  hiddenShare() {
+    const g = this.small.getContext('2d', { willReadFrequently: true });
+    g.clearRect(0, 0, TILE, TILE * DEPTHS);
+    this.copies.forEach(({ rect }, i) => g.drawImage(this.front, ...rect, 0, i * TILE, TILE, TILE));
+    const { data } = g.getImageData(0, 0, TILE, TILE * DEPTHS);
+    let seen = 0;
+    for (let n = 0; n < GRID * GRID; n++) {
+      seen += this.copies.reduce((left, { at }) => left * (1 - data[at[n]] / 255), 1);
+    }
+    return 1 - seen / GRID ** 2;
   }
 
   alphaAt(canvas, x, y) {

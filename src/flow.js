@@ -40,11 +40,49 @@ export function norm(m) {
   return Math.sqrt(s + Math.sqrt(Math.max(0, s * s - det(m) ** 2)));
 }
 
+// ---- projective maps: 3 x 3, listed by rows, acting on (x, y, 1) ------------
+
+export const mul3 = (m, n) => [0, 3, 6].flatMap((r) => [0, 1, 2].map(
+  (c) => m[r] * n[c] + m[r + 1] * n[c + 3] + m[r + 2] * n[c + 6],
+));
+export const shift3 = (x, y) => [1, 0, x, 0, 1, y, 0, 0, 1];
+export const widen = (m) => [m[0], m[1], 0, m[2], m[3], 0, 0, 0, 1];
+export const apply3 = (m, x, y) => {
+  const w = m[6] * x + m[7] * y + m[8];
+  return [(m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w];
+};
+export function invert3([a, b, c, d, e, f, g, h, i]) {
+  const m = [e * i - f * h, c * h - b * i, b * f - c * e, f * g - d * i, a * i - c * g, c * d - a * f, d * h - e * g, b * g - a * h, a * e - b * d];
+  const k = 1 / (a * m[0] + b * m[3] + c * m[6]);
+  return m.map((v) => v * k);
+}
+/** How a projective map stretches things right around a point. */
+export function slope3(m, x, y) {
+  const w = m[6] * x + m[7] * y + m[8];
+  const [u, v] = apply3(m, x, y);
+  return [(m[0] - u * m[6]) / w, (m[1] - u * m[7]) / w, (m[3] - v * m[6]) / w, (m[4] - v * m[7]) / w];
+}
+
+/** The map taking the unit square to a convex quad, or null if it is not one. */
+export function toQuad([[x0, y0], [x1, y1], [x2, y2], [x3, y3]]) {
+  const px = x0 - x1 + x2 - x3;
+  const py = y0 - y1 + y2 - y3;
+  const ax = x1 - x2;
+  const ay = y1 - y2;
+  const bx = x3 - x2;
+  const by = y3 - y2;
+  const area = ax * by - bx * ay;
+  const g = (px * by - py * bx) / area;
+  const h = (ax * py - ay * px) / area;
+  if (!(area < -1e-6 && Math.min(1 + g, 1 + h, 1 + g + h) > 0.02)) return null;
+  return [x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1];
+}
+
 const MAX_EXPONENT = 600;
 const safeExp = (x) => Math.exp(Math.min(MAX_EXPONENT, x));
 
 export class Flow {
-  /** `a` must shrink every vector. `hint` picks which way half turns go. */
+  /** Powers of `a` must shrink to nothing. `hint` picks which way half turns go. */
   constructor(a, hint = 1) {
     const half = (a[0] + a[3]) / 2;
     const disc = half * half - det(a);

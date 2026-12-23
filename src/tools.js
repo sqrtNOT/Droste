@@ -7,6 +7,7 @@ import { MAX_SCALE } from './recursion.js';
 export const STROKES = ['brush', 'eraser', 'clone', 'smudge', 'slice'];
 export const OUTLINES = ['lasso', 'box', 'ellipse'];
 const INK = '#ef7d3a';
+const CORNERS = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
 
 export class Tools {
   constructor(app, view, overlay) {
@@ -72,7 +73,7 @@ export class Tools {
     app.invalidate();
 
     if (tool === 'pan') this.gesture = { kind: 'pan', last: q };
-    else if (tool === 'frame') this.gesture = this.grabFrame(q) ?? { kind: 'pan', last: q };
+    else if (tool === 'frame') this.gesture = this.grabFrame(q, e) ?? { kind: 'pan', last: q };
     else if (tool === 'transform') {
       const grip = app.transform.active && app.transform.grab(app.view, q);
       this.gesture = grip ? { kind: 'transform', grip } : { kind: 'pan', last: q };
@@ -240,7 +241,7 @@ export class Tools {
     return this.app.recursion.frameCorners().map((p) => this.app.view.fromScene(...p));
   }
 
-  /** The copy's edge on the big picture, following any twist. */
+  /** The copy's edge on the big picture, following any spiral. */
   drawOutline(g) {
     const { recursion, view } = this.app;
     const corners = recursion.frameCorners();
@@ -296,31 +297,57 @@ export class Tools {
     return { corners, sides: [top, mid(1, 2), mid(2, 3), mid(3, 0)], knob };
   }
 
+  /** Are corners being pulled one at a time, rather than resizing? */
+  pulling(e) {
+    return Boolean(e?.ctrlKey || e?.metaKey) !== (this.app.state.corners === 'free');
+  }
+
   frameHit(q) {
     const near = (p) => Math.hypot(p[0] - q[0], p[1] - q[1]) < KNOB + 4;
     const { corners, sides, knob } = this.frameGrips();
     if (near(knob)) return { how: 'turn' };
     const corner = corners.findIndex(near);
-    if (corner >= 0) return { how: 'size', sign: [[-1, -1], [1, -1], [1, 1], [-1, 1]][corner] };
+    if (corner >= 0) return { how: 'size', sign: CORNERS[corner] };
     const side = sides.findIndex(near);
     if (side >= 0) return { how: 'size', sign: [[0, -1], [1, 0], [0, 1], [-1, 0]][side] };
     return this.app.recursion.inFrame(...this.app.view.toScene(...q)) ? { how: 'move' } : null;
   }
 
-  grabFrame(q) {
+  grabFrame(q, e) {
     const hit = this.frameHit(q);
     if (!hit) return null;
     this.app.pause();
-    return { kind: 'frame', ...hit, before: this.app.recursion.params(), grab: this.app.view.toScene(...q) };
+    const pull = hit.how === 'size' && this.pulling(e);
+    return {
+      kind: 'frame', ...hit, how: pull ? 'pull' : hit.how, before: this.app.recursion.params(), grab: this.app.view.toScene(...q),
+    };
+  }
+
+  /** Move one corner, or both ends of a side, and leave the others alone. */
+  pullFrame(from, sign, dx, dy) {
+    const { recursion: r } = this.app;
+    const c = Math.cos(from.angle);
+    const s = Math.sin(from.angle);
+    const x = (dx * c + dy * s) / from.sx;
+    const y = (dy * c - dx * s) / from.sy;
+    const goal = from.pull.map((v, i) => {
+      const [cx, cy] = CORNERS[i >> 1];
+      const moves = (sign[0] === 0 || sign[0] === cx) && (sign[1] === 0 || sign[1] === cy);
+      return moves ? v + (i % 2 ? y : x) : v;
+    });
+    // A frame that would fold over goes as far that way as it can.
+    const start = r.pull;
+    let step = 1;
+    for (let i = 0; i < 7 && !r.set({ pull: start.map((v, j) => v + (goal[j] - v) * step) }); i++) step /= 2;
   }
 
   dragFrame(g, q, e) {
     const { app } = this;
     const r = app.recursion;
     const { before: from, grab } = g;
-    const [zx, zy] = app.view.toScene(...q);
+    let [zx, zy] = app.view.toScene(...q);
     // An upright copy catches on the picture's edges, so the two can meet.
-    const reach = Math.abs(from.angle) < 0.002 ? 8 / app.view.height : 0;
+    const reach = Math.abs(from.angle) < 0.002 && !r.pulled ? 8 / app.view.height : 0;
     const snap = (v, edge) => (Math.abs(Math.abs(v) - edge) < reach ? Math.sign(v) * edge : v);
 
     if (g.how === 'move') {
@@ -339,12 +366,18 @@ export class Tools {
       let angle = from.angle + Math.atan2(zy - from.fy, zx - from.fx) - Math.atan2(grab[1] - from.fy, grab[0] - from.fx);
       if (e.shiftKey) angle = Math.round(angle / (Math.PI / 12)) * (Math.PI / 12);
       r.set({ angle });
+    } else if (g.how === 'pull') {
+      r.set(from);
+      this.pullFrame(from, g.sign, zx - grab[0], zy - grab[1]);
     } else {
       // The opposite corner or side holds still, or the middle with Alt.
       const [ax, ay] = g.sign;
       const c = Math.cos(from.angle);
       const s = Math.sin(from.angle);
       const was = [r.aspect * from.sx, from.sy];
+      // Follow the corner of the plain rectangle, wherever it has been pulled.
+      zx += from.fx + (ax * was[0] * c - ay * was[1] * s) / 2 - grab[0];
+      zy += from.fy + (ax * was[0] * s + ay * was[1] * c) / 2 - grab[1];
       const hold = e.altKey ? 0 : 1;
       const x0 = from.fx - (hold * (ax * was[0] * c - ay * was[1] * s)) / 2;
       const y0 = from.fy - (hold * (ax * was[0] * s + ay * was[1] * c)) / 2;
@@ -384,9 +417,8 @@ export class Tools {
       stem.moveTo(...sides[0]);
       stem.lineTo(...knob);
       outlined(g, stem, INK);
-      handles(g, corners, [...sides, knob]);
-    }
-    else if (state.outline && app.doc.copy.visible) this.drawOutline(g);
+      handles(g, corners, [...sides, knob], state.corners === 'free');
+    } else if (state.outline && app.doc.copy.visible) this.drawOutline(g);
     if (app.transform.active) {
       const corners = app.transform.corners(view);
       const knob = app.transform.knob(view);
@@ -471,13 +503,14 @@ function cross(g, [x, y], color, from = 4, to = 14) {
   outlined(g, path, color);
 }
 
-function handles(g, corners, extra = []) {
+function handles(g, corners, extra = [], free = false) {
   const box = new Path2D();
   corners.forEach((p, i) => (i ? box.lineTo(...p) : box.moveTo(...p)));
   box.closePath();
   outlined(g, box, INK);
   for (const [x, y] of [...corners, ...extra]) {
-    g.fillStyle = '#efe8d9';
+    // Corners that move on their own are drawn solid.
+    g.fillStyle = free && corners.some((p) => p[0] === x && p[1] === y) ? INK : '#efe8d9';
     g.strokeStyle = '#131c23';
     g.lineWidth = 1.5;
     g.beginPath();

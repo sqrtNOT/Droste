@@ -5,7 +5,7 @@
  */
 
 import { MAX_LAYERS } from './recursion.js';
-import { times } from './flow.js';
+import { mul3 } from './flow.js';
 
 const VERTEX = `#version 300 es
 void main() {
@@ -17,11 +17,12 @@ precision highp float;
 precision highp int;
 
 uniform vec2 uSize;
-uniform vec2 uOrigin;    // view centre, relative to the limit point
-uniform mat2 uStep;      // scene units per device pixel
+uniform mat3 uView;      // device pixels to the plane where nesting is linear
+uniform vec2 uTilt;      // brings that plane into perspective
 uniform vec2 uLimit;
 uniform vec2 uGapLow;    // from the limit point to the left and top edges
 uniform vec2 uGapHigh;   // and to the right and bottom ones
+uniform vec2 uMirror;    // sides where the picture carries on as a reflection
 uniform float uAspect;
 // The nesting matrix is uSign * exp(uRate + uSpiral); see flow.js.
 uniform mat2 uNest;
@@ -34,7 +35,8 @@ uniform float uLoss;
 uniform float uStride;   // longest safe search step, in layers
 uniform mat2 uCircle;
 uniform float uLogRadius;
-uniform bool uStretched;
+uniform bool uUneven;    // the copy is stretched
+uniform bool uSkewed;    // or in perspective
 // Escher twist.
 uniform bool uTwisted;
 uniform vec2 uGamma;
@@ -43,6 +45,8 @@ uniform float uHalfTurn;
 
 uniform int uLayers;
 uniform float uFirst;    // largest layer that exists
+uniform float uCrowding; // how far paint in front gives way when passed; see document.js
+uniform float uFit;      // device pixels of a picture that fits the window
 uniform float uLayerBase;
 uniform float uCopy;     // opacity of the nested copy
 uniform float uFeather;
@@ -80,7 +84,7 @@ float parity(float k) { return uSign < 0.0 && mod(k, 2.0) > 0.5 ? -1.0 : 1.0; }
 
 // How many layers in a point lies. The picture touches no deeper layer there.
 float depthOf(vec2 d) {
-  if (!uStretched) return (log(length(d)) - uLogRadius) / uRate;
+  if (!uUneven) return (log(length(d)) - uLogRadius) / uRate;
   float t = 0.0;
   for (int i = 0; i < 16; i++) {
     vec2 v = nest(-t) * d;
@@ -95,14 +99,14 @@ float depthOf(vec2 d) {
 // How far inside the picture a point is, blurred over one pixel: 0 to 1.
 // Distances are taken from the limit point, which may lie on the very edge.
 // There, going through picture coordinates would round them all to nothing.
-float cover(vec2 rel, vec2 px, float soft) {
-  vec2 inside = min(uGapLow + rel, uGapHigh - rel);
+float cover(vec2 off, vec2 px, float soft) {
+  vec2 inside = min(uGapLow + off, uGapHigh - off);
   vec2 e = clamp((inside + 0.5 * px) / (px + soft), 0.0, 1.0);
   return min(e.x, e.y);
 }
 
 vec4 sheet(sampler2D image, vec2 uv, mat2 d, float lod) {
-  if (!uStretched) return textureLod(image, uv, lod);
+  if (!uUneven && !uSkewed) return textureLod(image, uv, lod);
   vec2 k = vec2(0.8 / uAspect, 0.8);
   return textureGrad(image, uv, d[0] * k, d[1] * k);
 }
@@ -120,9 +124,13 @@ float chosen(vec2 u) {
 
 void main() {
   vec2 q = vec2(gl_FragCoord.x - 0.5 * uSize.x, 0.5 * uSize.y - gl_FragCoord.y);
-  vec2 z = uOrigin + uStep * q;
+  vec3 p = uView * vec3(q, 1.0);
+  if (abs(p.z) < 1e-20) p.z = 1e-20;
+  vec2 z = p.xy / p.z;
+  mat2 onScreen = (mat2(uView[0].xy, uView[1].xy) - outerProduct(z, vec2(uView[0].z, uView[1].z))) / p.z;
+  // The limit point itself is on no layer, so look just beside it.
+  if (length(z) < 1e-3 * length(onScreen[0])) z += 1e-2 * onScreen[0];
   float r = length(z);
-  if (r < 1e-18) { color = vec4(uBackground, 1.0); return; }
 
   // Address on the innermost layer that could show here: the point relative
   // to the limit point, and how it moves per pixel.
@@ -138,14 +146,17 @@ void main() {
     rel = e * vec2(cos(phi), sin(phi));
     vec2 across = e * vec2(-sin(phi), cos(phi));
     vec2 along = (uRate * rel + uSpiral * rel - uSpin * across) / uRate;
-    d = mat2(along, across) * complex(mul(uGamma, vec2(z.x, -z.y) / (r * r))) * uStep;
+    d = mat2(along, across) * complex(mul(uGamma, vec2(z.x, -z.y) / (r * r))) * onScreen;
   } else {
     last = max(floor(depthOf(z)), uFirst);
     mat2 e = parity(last) * nest(-last);
     rel = e * z;
-    d = e * uStep;
+    d = e * onScreen;
   }
   float first = max(last - float(uLayers) + 1.0, uFirst);
+  vec2 way = vec2(uMirror.x * rel.x > 0.0 ? -1.0 : 1.0, uMirror.y * rel.y > 0.0 ? -1.0 : 1.0);
+  rel *= way;
+  d = mat2(d[0] * way, d[1] * way);
 
   // Innermost layer first. Each step lays the picture so far into the frame of
   // the layer around it: back sheets, then the copy, then front sheets.
@@ -156,27 +167,42 @@ void main() {
   float k = last;
   for (int i = 0; i < ${MAX_LAYERS}; i++) {
     if (k < first) break;
-    vec2 u = uLimit + rel;
-    vec2 px = vec2(length(vec2(d[0].x, d[1].x)), length(vec2(d[0].y, d[1].y)));
+    // Bring the point into perspective. Beyond the horizon there is nothing.
+    vec2 off = rel;
+    mat2 du = d;
+    bool seen = true;
+    if (uSkewed) {
+      float fall = 1.0 - dot(uTilt, rel);
+      seen = fall > 1e-4;
+      fall = max(fall, 1e-4);
+      off = rel / fall;
+      du = (mat2(fall) + outerProduct(rel, uTilt)) * d / (fall * fall);
+    }
+    vec2 u = uLimit + off;
+    vec2 px = vec2(length(vec2(du[0].x, du[1].x)), length(vec2(du[0].y, du[1].y)));
     vec2 uv = vec2(u.x / uAspect + 0.5, u.y + 0.5);
     float lod = max(0.0, log2(px.y * uHeight) - 0.35);
 
     // The copy built so far, clipped to its own rectangle.
     sum *= edge * uCopy;
     ants *= edge;
-    if (sum.a < 0.999) sum = over(sum, tinted(sheet(uBack, uv, d, lod), k + uLayerBase));
-    vec4 front = sheet(uFront, uv, d, lod);
+    if (sum.a < 0.999) sum = over(sum, tinted(sheet(uBack, uv, du, lod), k + uLayerBase));
+    vec4 front = sheet(uFront, uv, du, lod);
+    if (uCrowding > 0.0) {
+      float past = log(sqrt(abs(determinant(d))) * uFit) / uRate;
+      front *= 1.0 - uCrowding * edge * smoothstep(0.35, 1.0, past);
+    }
     if (front.a > 0.0) sum = over(tinted(front, k + uLayerBase), sum);
 
     // The mark is drawn just inside the edge, a pixel and a half wide.
-    if (uAnts >= 0.0 && max(px.x, px.y) * uHeight < 14.0 && cover(rel, px * 0.001, 0.0) > 0.5) {
+    if (uAnts >= 0.0 && max(px.x, px.y) * uHeight < 14.0 && seen && cover(off, px * 0.001, 0.0) > 0.5) {
       vec2 s = 1.5 * px;
       float n = chosen(u + vec2(s.x, 0.0)) + chosen(u - vec2(s.x, 0.0)) + chosen(u + vec2(0.0, s.y)) + chosen(u - vec2(0.0, s.y));
       if (chosen(u) > 0.5 && n < 3.5) ants = 1.0;
     }
 
-    edge = cover(rel, px, uFeather);
-    rim = cover(rel, px, 0.0);
+    edge = seen ? cover(off, px, uFeather) : 0.0;
+    rim = seen ? cover(off, px, 0.0) : 0.0;
     rel = uNest * rel;
     d = uNest * d;
     k -= 1.0;
@@ -281,11 +307,11 @@ export class Renderer {
     const dpr = canvas.width / view.w;
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.uniform2f(at.uSize, canvas.width, canvas.height);
-    gl.uniform2f(at.uOrigin, view.v0x - r.cx, view.v0y - r.cy);
     // GLSL matrices are listed by column.
     const matrix = (where, [a, b, c, d]) => gl.uniformMatrix2fv(where, false, [a, c, b, d]);
     const { flow } = r;
-    matrix(at.uStep, times(view.m, 1 / dpr));
+    gl.uniformMatrix3fv(at.uView, true, mul3(view.toW, [1 / dpr, 0, 0, 0, 1 / dpr, 0, 0, 0, 1]));
+    gl.uniform2f(at.uTilt, ...r.tilt);
     matrix(at.uNest, r.a);
     matrix(at.uSpiral, flow.n);
     matrix(at.uCircle, flow.circle);
@@ -296,18 +322,23 @@ export class Renderer {
     gl.uniform1f(at.uLoss, flow.loss);
     gl.uniform1f(at.uStride, 20 / flow.fastest);
     gl.uniform1f(at.uLogRadius, Math.log(flow.radius));
-    gl.uniform1i(at.uStretched, r.stretched);
+    gl.uniform1i(at.uUneven, r.uneven);
+    gl.uniform1i(at.uSkewed, r.tilted);
     gl.uniform1i(at.uTwisted, r.twist !== 0);
     gl.uniform2f(at.uLimit, r.cx, r.cy);
-    const gap = (d) => (Math.abs(d) < 1e-9 ? 0 : d);
-    gl.uniform2f(at.uGapLow, gap(r.aspect / 2 + r.cx), gap(0.5 + r.cy));
-    gl.uniform2f(at.uGapHigh, gap(r.aspect / 2 - r.cx), gap(0.5 - r.cy));
+    const [mx, my] = r.mirror;
+    gl.uniform2f(at.uMirror, mx, my);
+    // A mirrored side is no edge at all.
+    gl.uniform2f(at.uGapLow, mx < 0 ? 1e6 : r.aspect / 2 + r.cx, my < 0 ? 1e6 : 0.5 + r.cy);
+    gl.uniform2f(at.uGapHigh, mx > 0 ? 1e6 : r.aspect / 2 - r.cx, my > 0 ? 1e6 : 0.5 - r.cy);
     gl.uniform2f(at.uGamma, r.gx, r.gy);
     gl.uniform1f(at.uSpin, flow.spin);
     gl.uniform1f(at.uHalfTurn, flow.halfTurn);
     gl.uniform1f(at.uAspect, r.aspect);
     gl.uniform1i(at.uLayers, Math.min(MAX_LAYERS, r.slack + 7));
-    gl.uniform1f(at.uFirst, doc.closed ? 0 : -1e9);
+    gl.uniform1f(at.uFirst, doc.single ? 0 : -1e9);
+    gl.uniform1f(at.uCrowding, doc.crowding);
+    gl.uniform1f(at.uFit, view.fitHeight * dpr);
     gl.uniform1f(at.uLayerBase, view.layer % 100);
     gl.uniform1f(at.uCopy, doc.copy.visible ? doc.copy.opacity : 0);
     gl.uniform1f(at.uFeather, look.feather);

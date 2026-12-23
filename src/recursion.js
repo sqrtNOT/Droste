@@ -4,31 +4,37 @@
  * Base coordinates: the picture is a rectangle centred on the origin, one unit
  * tall and `aspect` units wide, y pointing down.
  *
- * The copy of the picture inside the picture is placed by
+ * The copy of the picture inside the picture is placed by a map H, which takes
+ * the rectangle to any four-cornered frame. H has one fixed point c in there:
+ * the limit point every zoom falls into. Close to c, H acts as a matrix A.
  *
- *     T(z) = f + A z,      A = rotation(angle) * diag(sx, sy)
+ * If the frame is a parallelogram that is the whole story. If it is not, H is a
+ * perspective map, but there is one more change of coordinates
  *
- * so it may be stretched as well as shrunk. T has one fixed point c: the limit
- * point every zoom falls into. Layer k is the picture after k applications of
- * T, so a point z of the scene has layer-k coordinates
+ *     w = (u - c) / (1 + l . (u - c))
  *
- *     u_k = c + A^-k (z - c)
+ * in which H is exactly w -> A w. (The line where the denominator vanishes is
+ * the one H leaves in place; it never crosses the picture.) So everything below
+ * works in w, where layer k of a point is simply A^-k w, and only converts to
+ * picture coordinates at the last moment.
  *
  * Without a twist the scene is flat: it is layer 0 itself, and zooming follows
- * the continuous powers of A (see flow.js). If the copy is stretched, so is the
- * view on the way from one layer to the next, and it arrives with the edges of
- * the copy exactly where the edges of the picture were.
+ * the continuous powers of A (see flow.js). If the copy is stretched or in
+ * perspective, so is the view on the way from one layer to the next, and it
+ * arrives with the edges of the copy exactly where the picture's edges were.
  *
- * With a twist the scene is a complex plane, and the picture is reached through
- * log space. There "one layer deeper" is a translation by a = rate + i turn,
- * and the Escher twist is a single complex multiplication by
+ * With a twist the scene is a complex plane, and w is reached through log
+ * space. There "one layer deeper" is a translation by a = rate + i turn, and
+ * the Escher twist is a single complex multiplication by
  *
  *     gamma = 1 + m a / (2 pi i)
  *
  * which sends one full turn (2 pi i) to one full turn plus m layers.
  */
 
-import { Flow, IDENTITY, apply, det, invert, mul, norm, rotation, times, turnOf } from './flow.js';
+import {
+  Flow, apply, apply3, det, invert, invert3, mul, mul3, norm, rotation, shift3, slope3, times, toQuad, turnOf, widen,
+} from './flow.js';
 
 const TAU = Math.PI * 2;
 
@@ -37,10 +43,17 @@ export const MAX_SCALE = 0.97;
 /** The copy's mean scale stays below this, or layers would never thin out. */
 const MAX_MEAN = 0.92;
 /** Hard limit on layers considered per pixel; matches the shader's loop. */
-export const MAX_LAYERS = 48;
+export const MAX_LAYERS = 64;
 const MAX_SLACK = MAX_LAYERS - 7;
+/** Corners in the frame's own units, in the order they are listed everywhere. */
+const SIGNS = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+export const NO_PULL = [0, 0, 0, 0, 0, 0, 0, 0];
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const smoothstep = (a, b, x) => {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+};
 
 export class Recursion {
   constructor(params = {}) {
@@ -50,15 +63,18 @@ export class Recursion {
     this.sx = 0.5;
     this.sy = 0.5;
     this.angle = 0;
+    this.pull = NO_PULL; // how far each corner is dragged, x and y, in frame units
     this.twist = 0;
     this.set(params);
   }
 
   /**
-   * Change any of aspect, fx, fy, sx, sy, angle, twist and refresh the rest.
-   * `scale` sets the width and height of the copy together.
+   * Change any of aspect, fx, fy, sx, sy, angle, pull, twist and refresh the
+   * rest. `scale` sets the width and height of the copy together. Returns
+   * false, changing nothing, if the frame would fold over or spill out.
    */
   set({ scale, ...params }) {
+    const was = { ...this };
     if (scale !== undefined) {
       this.sx = scale;
       this.sy = scale;
@@ -67,60 +83,151 @@ export class Recursion {
     this.sx = clamp(this.sx, MIN_SCALE, MAX_SCALE);
     this.sy = clamp(this.sy, MIN_SCALE, MAX_SCALE);
     if (this.sx * this.sy > MAX_MEAN ** 2) {
-      if (this.stretched) this.sy = MAX_MEAN ** 2 / this.sx;
+      if (Math.abs(this.sx - this.sy) > 1e-9) this.sy = MAX_MEAN ** 2 / this.sx;
       else this.sx = this.sy = MAX_MEAN;
     }
     this.angle = Math.atan2(Math.sin(this.angle), Math.cos(this.angle));
     this.fx = clamp(this.fx, -this.aspect / 2, this.aspect / 2);
     this.fy = clamp(this.fy, -0.5, 0.5);
+    this.pulled = this.pull.some((v) => Math.abs(v) > 1e-9);
 
-    const { sx, sy, angle, fx, fy, aspect } = this;
-    this.a = mul(rotation(angle), [sx, 0, 0, sy]);
-    [this.cx, this.cy] = apply(invert([1 - this.a[0], -this.a[1], -this.a[2], 1 - this.a[3]]), fx, fy);
-    this.flow = new Flow(this.a, angle);
-    const w = aspect / 2;
-    this.flow.enclose([[-w, -0.5], [w, -0.5], [w, 0.5], [-w, 0.5]].map(([x, y]) => [x - this.cx, y - this.cy]));
+    if (!this.settle()) {
+      Object.assign(this, was);
+      return false;
+    }
+
     this.ls = this.flow.rate;
     this.turn = this.flow.spin + this.flow.halfTurn;
-
     // Twist, and the self-similarity ratio of the twisted plane: a / gamma.
     this.gx = 1 + (this.twist * this.turn) / TAU;
     this.gy = (-this.twist * this.ls) / TAU;
     this.g2 = this.gx ** 2 + this.gy ** 2;
     this.lpx = (this.ls * this.gx + this.turn * this.gy) / this.g2;
     this.lpy = (this.turn * this.gx - this.ls * this.gy) / this.g2;
-    this.slack = this.findSlack();
-    return this;
+
+    // From the scene to w, and back.
+    const { cx, cy, tilt: [lx, ly] } = this;
+    this.toW = this.twist ? shift3(-cx, -cy) : [1, 0, -cx, 0, 1, -cy, lx, ly, 1 - lx * cx - ly * cy];
+    this.fromW = invert3(this.toW);
+    return true;
   }
 
-  get stretched() {
-    return Math.abs(this.sx - this.sy) > 1e-9;
+  /**
+   * Work out the nesting, moving the copy if need be so that the larger and
+   * larger pictures around it cover the whole plane. That takes a limit point
+   * inside the picture. It may sit right on an edge only if the copy is
+   * upright: then the picture is mirrored there, and carries on.
+   */
+  settle() {
+    const w = this.aspect / 2;
+    for (let i = 0; i < 40; i++) {
+      if (!this.nest()) return false;
+      const { a, cx, cy } = this;
+      this.upright = !this.pulled && Math.abs(this.angle) < 1e-9;
+      const room = this.upright ? 0 : 0.002;
+      let x = clamp(cx, room - w, w - room);
+      let y = clamp(cy, room - 0.5, 0.5 - room);
+      if (Math.abs(x - cx) + Math.abs(y - cy) < 1e-9) {
+        const at = (v, edge) => (this.upright && Math.abs(Math.abs(v) - edge) < 1e-6 ? Math.sign(v) : 0);
+        this.mirror = [at(cx, w), at(cy, 0.5)];
+        this.slack = this.findSlack();
+        if (this.slack <= MAX_SLACK) return true;
+        // So close to an edge that too many layers miss a spot beside it.
+        x = cx * 0.94;
+        y = cy * 0.94;
+      }
+      this.fx += (1 - a[0]) * (x - cx) - a[1] * (y - cy);
+      this.fy += (1 - a[3]) * (y - cy) - a[2] * (x - cx);
+    }
+    this.slack = MAX_SLACK;
+    return true;
+  }
+
+  /** Find the limit point, the matrix A there, and the tilt l. */
+  nest() {
+    const { sx, sy, angle, fx, fy, aspect, pull } = this;
+    const w = aspect / 2;
+    const frame = mul(rotation(angle), [sx, 0, 0, sy]);
+    if (!this.pulled) {
+      this.a = frame;
+      [this.cx, this.cy] = apply(invert([1 - frame[0], -frame[1], -frame[2], 1 - frame[3]]), fx, fy);
+      this.tilt = [0, 0];
+    } else {
+      const quad = toQuad(SIGNS.map(([x, y], i) => [x * w + pull[i * 2], y / 2 + pull[i * 2 + 1]]));
+      if (!quad) return false;
+      const h = mul3(mul3(mul3(shift3(fx, fy), widen(frame)), quad), [1 / aspect, 0, 0.5, 0, 1, 0.5, 0, 0, 1]);
+      let c = [fx, fy];
+      for (let i = 0; i < 600; i++) {
+        const next = apply3(h, ...c);
+        const far = Math.hypot(next[0] - c[0], next[1] - c[1]);
+        c = next;
+        if (!(far > 1e-15)) break;
+      }
+      [this.cx, this.cy] = c;
+      const local = mul3(mul3(shift3(-c[0], -c[1]), h), shift3(...c));
+      this.a = [local[0], local[1], local[3], local[4]].map((v) => v / local[8]);
+      const { a } = this;
+      this.tilt = apply(invert([1 - a[0], -a[2], -a[1], 1 - a[3]]), local[6] / local[8], local[7] / local[8]);
+      const sound = SIGNS.every(([x, y]) => this.dip(x * w - c[0], y / 2 - c[1]) > 0.04);
+      const size = Math.sqrt(det(a));
+      if (!sound || !(size > 0.02 && size <= MAX_MEAN) || norm(a) > 4) return false;
+    }
+    const { a } = this;
+    this.uneven = Math.abs(a[0] - a[3]) + Math.abs(a[1] + a[2]) > 1e-9;
+    this.tilted = Math.hypot(...this.tilt) > 1e-9;
+    this.flow = new Flow(a, angle);
+    this.flow.enclose(SIGNS.map(([x, y]) => this.wrap(x * w, y / 2)));
+    return true;
+  }
+
+  dip(dx, dy) {
+    return 1 + this.tilt[0] * dx + this.tilt[1] * dy;
+  }
+
+  /** Picture coordinates to w. */
+  wrap(x, y) {
+    const dx = x - this.cx;
+    const dy = y - this.cy;
+    const k = this.dip(dx, dy);
+    return [dx / k, dy / k];
+  }
+
+  /** w to picture coordinates, or null beyond the horizon. */
+  unwrap(x, y) {
+    const k = 1 - this.tilt[0] * x - this.tilt[1] * y;
+    return k > 1e-6 ? [this.cx + x / k, this.cy + y / k] : null;
   }
 
   /** Mean scale of the copy. */
   get scale() {
-    return Math.sqrt(this.sx * this.sy);
+    return Math.sqrt(det(this.a));
   }
 
   /** How many layers can miss a point before one is guaranteed to show it. */
   findSlack() {
-    if (!this.contains(this.cx, this.cy, -1e-4)) return MAX_SLACK;
     let most = 0;
-    for (let i = 0; i < 72; i++) {
-      const t = (i / 72) * TAU;
-      let p = apply(this.flow.circle, Math.cos(t), Math.sin(t));
-      for (let j = 0; j < MAX_SLACK; j++) {
-        if (!this.contains(this.cx + p[0], this.cy + p[1])) most = Math.max(most, j + 1);
+    for (let i = 0; i < 90; i++) {
+      const t = (i / 90) * TAU;
+      let p = this.reflect(...apply(this.flow.circle, Math.cos(t), Math.sin(t)));
+      for (let j = 0; j <= MAX_SLACK; j++) {
+        const u = this.unwrap(...p);
+        if (!u || !this.contains(...u)) most = Math.max(most, j + 1);
         p = apply(this.a, ...p);
       }
     }
     return most;
   }
 
+  /** Bring a point beyond a shared edge back into the picture. */
+  reflect(x, y) {
+    const [mx, my] = this.mirror;
+    return [mx * x > 0 ? -x : x, my * y > 0 ? -y : y];
+  }
+
   /** The user-editable values, for saving and undo. */
   params() {
-    const { fx, fy, sx, sy, angle, twist } = this;
-    return { fx, fy, sx, sy, angle, twist };
+    const { fx, fy, sx, sy, angle, pull, twist } = this;
+    return { fx, fy, sx, sy, angle, pull, twist };
   }
 
   contains(x, y, mx = 0, my = mx) {
@@ -132,22 +239,46 @@ export class Recursion {
    * the edges inward by that distance.
    */
   frameCorners(depth = 1, tuck = 0) {
-    const m = this.flow.power(depth);
-    const w = Math.max(0, this.aspect / 2 - tuck / Math.hypot(m[0], m[2]));
-    const h = Math.max(0, 0.5 - tuck / Math.hypot(m[1], m[3]));
-    return [[-w, -h], [w, -h], [w, h], [-w, h]].map(([x, y]) => {
-      const p = apply(m, x - this.cx, y - this.cy);
-      return [this.cx + p[0], this.cy + p[1]];
+    const m = this.nesting(depth);
+    const w = this.aspect / 2;
+    return SIGNS.map(([x, y]) => {
+      const s = tuck ? slope3(m, x * w, y / 2) : null;
+      const kx = tuck ? Math.max(0, w - tuck / Math.hypot(s[0], s[2])) : w;
+      const ky = tuck ? Math.max(0, 0.5 - tuck / Math.hypot(s[1], s[3])) : 0.5;
+      return apply3(m, x * kx, y * ky);
     });
+  }
+
+  /** The map that places the copy `depth` layers in. */
+  nesting(depth) {
+    const { cx, cy } = this;
+    return mul3(mul3(shift3(cx, cy), this.unwrapping()), mul3(widen(this.flow.power(depth)), this.wrapping()));
+  }
+
+  /** An n by n grid of points on the picture, as they lie on a copy. */
+  gridOnCopy(depth, n) {
+    const m = this.nesting(depth);
+    return Array.from({ length: n * n }, (_, i) => apply3(
+      m, (((i % n) + 0.5) / n - 0.5) * this.aspect, (Math.floor(i / n) + 0.5) / n - 0.5,
+    ));
+  }
+
+  wrapping() {
+    const { cx, cy, tilt: [lx, ly] } = this;
+    return [1, 0, -cx, 0, 1, -cy, lx, ly, 1 - lx * cx - ly * cy];
+  }
+
+  unwrapping() {
+    return [1, 0, 0, 0, 1, 0, -this.tilt[0], -this.tilt[1], 1];
   }
 
   /** Is the point covered by the copy `depth` layers in? */
   inFrame(x, y, depth = 1) {
-    const p = apply(this.flow.power(-depth), x - this.cx, y - this.cy);
-    return this.contains(this.cx + p[0], this.cy + p[1]);
+    const u = this.unwrap(...apply(this.flow.power(-depth), ...this.wrap(x, y)));
+    return u !== null && this.contains(...u);
   }
 
-  /** Log-space position of a point given relative to the limit point. */
+  /** Log-space position of a point given in w. */
   toLog(x, y) {
     const { flow, ls } = this;
     const t = flow.time(x, y);
@@ -157,9 +288,9 @@ export class Recursion {
 }
 
 /**
- * Maps screen pixels (measured from the viewport centre) to the scene plane:
- * p = v0 + m q. Because the scene repeats from layer to layer, the view is
- * folded back into one period after every change and never runs out of
+ * Maps screen pixels (measured from the viewport centre) to the scene, by the
+ * projective map `u`. Because the scene repeats from layer to layer, the view
+ * is folded back into one period after every change and never runs out of
  * floating-point range. `layer` counts the folds.
  */
 export class View {
@@ -176,7 +307,8 @@ export class View {
     const was = this.fitHeight;
     this.w = w;
     this.h = h;
-    this.m = times(this.m, was / this.fitHeight);
+    const k = was / this.fitHeight;
+    this.put(mul3(this.u, [k, 0, 0, 0, k, 0, 0, 0, 1]));
     this.normalize();
   }
 
@@ -186,20 +318,37 @@ export class View {
   }
 
   reset() {
-    this.v0x = 0;
-    this.v0y = 0;
-    this.m = times(IDENTITY, 1 / this.fitHeight);
+    const k = 1 / this.fitHeight;
+    this.put([k, 0, 0, 0, k, 0, 0, 0, 1]);
     this.layer = 0;
+  }
+
+  put(u) {
+    const k = 1 / Math.hypot(...u);
+    this.u = u.map((v) => v * k);
+  }
+
+  /** Screen to w (or, with a twist, to the plane around the limit point). */
+  get toW() {
+    return mul3(this.r.toW, this.u);
+  }
+
+  /** Screen position of the limit point, and scene units per pixel there. */
+  get middle() {
+    const at = this.fromScene(this.r.cx, this.r.cy);
+    return { at, m: slope3(this.u, ...at) };
   }
 
   /** Undo any stretching of the view, keeping its size and turn. */
   square() {
-    this.m = times(rotation(turnOf(this.m)), Math.sqrt(det(this.m)));
+    const { at, m } = this.middle;
+    const even = times(rotation(turnOf(m)), Math.sqrt(det(m)));
+    this.put(mul3(mul3(shift3(this.r.cx, this.r.cy), widen(even)), shift3(-at[0], -at[1])));
   }
 
-  /** On-screen height of the outer picture, averaged over both directions. */
+  /** On-screen height of the outer picture, as measured at the limit point. */
   get height() {
-    return 1 / Math.sqrt(det(this.m));
+    return 1 / Math.sqrt(det(this.middle.m));
   }
 
   /** Continuous depth in layers; grows by 1 each time the picture repeats. */
@@ -208,66 +357,59 @@ export class View {
   }
 
   toScene(qx, qy) {
-    const [x, y] = apply(this.m, qx, qy);
-    return [this.v0x + x, this.v0y + y];
+    return apply3(this.u, qx, qy);
   }
 
   fromScene(x, y) {
-    return apply(invert(this.m), x - this.v0x, y - this.v0y);
+    return apply3(invert3(this.u), x, y);
   }
 
   pan(dx, dy) {
-    const [x, y] = apply(this.m, dx, dy);
-    this.v0x -= x;
-    this.v0y -= y;
+    this.put(mul3(this.u, shift3(-dx, -dy)));
   }
 
-  /** Change the view's matrix, holding a scene point where it is on screen. */
-  pinned(px, py, m) {
-    const [x, y] = apply(m, ...this.fromScene(px, py));
-    this.v0x = px - x;
-    this.v0y = py - y;
-    this.m = m;
+  /** Apply `m` around the limit point and turn the screen, holding (px, py). */
+  move(m, turn, px, py) {
+    const { r } = this;
+    const [x, y] = this.fromScene(px, py);
+    this.put(mul3(mul3(mul3(r.fromW, widen(m)), this.toW), widen(rotation(turn))));
+    const now = this.fromScene(px, py);
+    this.pan(x - now[0], y - now[1]);
     this.normalize();
   }
 
   /** Scale and optionally rotate about a scene point, which stays put. */
   zoomAbout(px, py, factor, turn = 0) {
     const { r } = this;
-    if (r.twist || !r.stretched) {
-      this.pinned(px, py, times(mul(this.m, rotation(turn)), 1 / factor));
+    if (r.twist || (!r.uneven && !r.tilted)) {
+      this.move([1 / factor, 0, 0, 1 / factor], turn, px, py);
       return;
     }
     // The stretch has to keep pace with the zoom for the edges to meet, but
     // any turning along the way is taken back out.
     const n = Math.log(factor) / -r.ls;
-    this.pinned(px, py, mul(mul(r.flow.exp(n), this.m), rotation(turn - r.flow.spin * n)));
+    this.move(r.flow.exp(n), turn - r.flow.spin * n, px, py);
   }
 
   /** Move along the picture's own symmetry; n = 1 looks identical to n = 0. */
   travel(n) {
     const { cx, cy, lpx, lpy, twist, flow } = this.r;
-    const m = twist
-      ? mul(times(rotation(n * lpy), Math.exp(n * lpx)), this.m)
-      : mul(mul(flow.exp(n), this.m), rotation(flow.halfTurn * n));
-    this.pinned(cx, cy, m);
+    if (twist) this.move(times(rotation(n * lpy), Math.exp(n * lpx)), 0, cx, cy);
+    else this.move(flow.exp(n), flow.halfTurn * n, cx, cy);
   }
 
   centerOnLimit() {
-    this.v0x = this.r.cx;
-    this.v0y = this.r.cy;
+    const [x, y] = this.fromScene(this.r.cx, this.r.cy);
+    this.pan(-x, -y);
   }
 
   normalize() {
-    const { cx, cy, lpx, lpy, twist, flow } = this.r;
+    const { r } = this;
     // The epsilon keeps a view sitting exactly on the boundary from flapping.
-    const n = Math.floor(Math.log(this.height / this.fitHeight) / -lpx + 1e-9);
+    const n = Math.floor(Math.log(this.height / this.fitHeight) / -r.lpx + 1e-9);
     if (n === 0 || !Number.isFinite(n)) return;
-    const fold = twist ? times(rotation(-n * lpy), Math.exp(-n * lpx)) : flow.power(-n);
-    const [x, y] = apply(fold, this.v0x - cx, this.v0y - cy);
-    this.v0x = cx + x;
-    this.v0y = cy + y;
-    this.m = mul(fold, this.m);
+    const fold = r.twist ? times(rotation(-n * r.lpy), Math.exp(-n * r.lpx)) : r.flow.power(-n);
+    this.put(mul3(mul3(r.fromW, widen(fold)), this.toW));
     this.layer += n;
   }
 
@@ -277,31 +419,31 @@ export class View {
    */
   spread(qx, qy) {
     const { r } = this;
-    const [x, y] = this.toScene(qx, qy);
-    const d = Math.hypot(x - r.cx, y - r.cy);
-    if (r.twist || !r.stretched || d < 1e-9) return d;
-    return r.flow.radius * Math.exp(r.ls * r.flow.time(x - r.cx, y - r.cy));
+    const [x, y] = apply3(this.toW, qx, qy);
+    const d = Math.hypot(x, y);
+    if (r.twist || !r.uneven || d < 1e-9) return d;
+    return r.flow.radius * Math.exp(r.ls * r.flow.time(x, y));
   }
 
   /**
-   * Address of a screen point: where it falls on layer `base`, and `m`, which
-   * turns small steps on screen into steps on that layer. `near` picks the
-   * branch of the angle closest to a previous one, so a stroke can circle the
-   * limit point without jumping layers. Returns null on the limit point.
+   * Address of a screen point: its w on layer `base`, as `rel`, and `m`, which
+   * turns small steps on screen into steps there. `near` picks the branch of
+   * the angle closest to a previous one, so a stroke can circle the limit point
+   * without jumping layers. Returns null on the limit point.
    */
   locate(qx, qy, near = null) {
     const { r } = this;
     const { flow, ls, gx, gy } = r;
-    const [sx, sy] = this.toScene(qx, qy);
-    const dx = sx - r.cx;
-    const dy = sy - r.cy;
+    const w = this.toW;
+    const [dx, dy] = apply3(w, qx, qy);
+    const step = slope3(w, qx, qy);
     const d = Math.hypot(dx, dy);
-    if (!(d > 1e-9)) return null;
+    if (!(d > 1e-9 && d < Infinity)) return null;
     let arg = Math.atan2(dy, dx);
     if (near !== null) arg += TAU * Math.round((near - arg) / TAU);
     if (!r.twist) {
-      const t = r.stretched ? flow.time(dx, dy) : Math.log(d / flow.radius) / ls;
-      return { arg, t, base: 0, rel: [dx, dy], m: this.m };
+      const t = r.uneven ? flow.time(dx, dy) : Math.log(d / flow.radius) / ls;
+      return { arg, t, base: 0, ...this.folded([dx, dy], step) };
     }
     const lx = Math.log(d);
     const wx = gx * lx - gy * arg;
@@ -316,9 +458,16 @@ export class View {
     const along = apply(flow.matrix, ...rel).map((v, i) => (v - flow.spin * round[i]) / ls);
     const m = mul(
       mul([along[0], round[0], along[1], round[1]], [gx, -gy, gy, gx]),
-      mul(times([dx, dy, -dy, dx], 1 / (d * d)), this.m),
+      mul(times([dx, dy, -dy, dx], 1 / (d * d)), step),
     );
-    return { arg, t, base, rel, m };
+    return { arg, t, base, ...this.folded(rel, m) };
+  }
+
+  folded(rel, m) {
+    const at = this.r.reflect(...rel);
+    const fx = at[0] === rel[0] ? 1 : -1;
+    const fy = at[1] === rel[1] ? 1 : -1;
+    return { rel: at, m: [m[0] * fx, m[1] * fx, m[2] * fy, m[3] * fy] };
   }
 
   /**
@@ -329,29 +478,40 @@ export class View {
   onLayer(loc, k) {
     const { r } = this;
     const step = r.flow.power(loc.base - k);
-    const [x, y] = apply(step, ...loc.rel);
-    const m = mul(step, loc.m);
+    const [wx, wy] = apply(step, ...loc.rel);
+    const flat = mul(step, loc.m);
+    const at = r.unwrap(wx, wy);
+    if (!at) return { x: 1e9, y: 1e9, m: flat, scale: Infinity, turn: 0, ex: Infinity, ey: Infinity, solid: 1 };
+    const m = r.tilted ? mul(slope3(r.unwrapping(), wx, wy), flat) : flat;
     return {
-      x: r.cx + x,
-      y: r.cy + y,
+      x: at[0],
+      y: at[1],
       m,
-      scale: Math.sqrt(det(m)),
+      scale: Math.sqrt(Math.abs(det(m))),
       turn: turnOf(m),
       ex: Math.hypot(m[0], m[1]),
       ey: Math.hypot(m[2], m[3]),
+      solid: this.solid(Math.sqrt(Math.abs(det(flat)))),
     };
+  }
+
+  /**
+   * How solid paint in front of the centre is on a layer seen at this scale.
+   * It has to thin out as the view passes through, or the next larger picture
+   * would hide everything. The shader does the same sum.
+   */
+  solid(scale) {
+    return 1 - smoothstep(0.35, 1, Math.log(scale * this.fitHeight) / this.r.ls);
   }
 
   /** Screen position of a point of layer k: the inverse of locate + onLayer. */
   fromLayer(x, y, k) {
     const { r } = this;
     const { cx, cy, gx, gy, g2 } = r;
-    if (!r.twist) {
-      const p = apply(r.flow.power(k), x - cx, y - cy);
-      return this.fromScene(cx + p[0], cy + p[1]);
-    }
-    if (Math.hypot(x - cx, y - cy) < 1e-12) return this.fromScene(cx, cy);
-    const [wx, wy] = r.toLog(x - cx, y - cy);
+    const w = r.wrap(x, y);
+    if (!r.twist) return apply3(invert3(this.toW), ...apply(r.flow.power(k), ...w));
+    if (Math.hypot(...w) < 1e-12) return this.fromScene(cx, cy);
+    const [wx, wy] = r.toLog(...w);
     const lx = wx + k * r.ls;
     const ly = wy + k * r.turn;
     const m = Math.exp((lx * gx + ly * gy) / g2);

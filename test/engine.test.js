@@ -35,6 +35,9 @@ const SHAPES = {
   wide: { sx: 0.7, sy: 0.3 },
   'tall and turned': { sx: 0.25, sy: 0.6, angle: 0.9 },
   'upside down': { sx: 0.5, sy: 0.35, angle: 3.1 },
+  slanted: { pull: [0.2, 0, 0.2, 0, -0.1, 0, -0.1, 0] },
+  perspective: { sx: 0.55, sy: 0.5, pull: [0, 0.15, 0, 0, 0, 0, 0.1, -0.2] },
+  flush: { sx: 0.6, sy: 0.5, angle: 0, fx: (4 / 3) * 0.2, fy: 0.25 },
 };
 const CASES = Object.entries(SHAPES).flatMap(([shape, params]) => (
   [0, 1, -2].map((twist) => [`${shape}, twist ${twist}`, { ...params, twist }])
@@ -127,6 +130,56 @@ test('continuous powers meet the matrix they came from', () => {
     const [x, y] = apply(flow.exp(4.3), ...apply(flow.circle, Math.cos(1), Math.sin(1)));
     close(flow.time(x, y), 4.3, 1e-7);
   }
+});
+
+for (const [name, params] of CASES) {
+  test(`some layer shows every spot, wherever the view goes (${name})`, () => {
+    const { view } = setup(params);
+    for (const pan of [0, 900, -4000]) {
+      view.pan(pan, pan / 3);
+      for (let i = 0; i < 7; i++) {
+        view.travel(1 / 7);
+        for (let x = -500; x <= 500; x += 83) {
+          for (let y = -375; y <= 375; y += 71) {
+            const loc = view.locate(x, y);
+            if (loc) assert.notEqual(view.innermost(loc), null, `${x}, ${y} at depth ${view.depth}`);
+          }
+        }
+      }
+    }
+  });
+}
+
+test('a frame dragged out of the picture is brought back far enough', () => {
+  const r = new Recursion({ sx: 0.5, sy: 0.5, angle: 0.3 });
+  r.set({ fx: 0.6, fy: 0.5 });
+  assert.ok(r.contains(r.cx, r.cy) && r.slack < 58);
+});
+
+test('a frame that folds over is refused and changes nothing', () => {
+  const r = new Recursion({ sx: 0.5, sy: 0.5 });
+  const { cx } = r;
+  assert.equal(r.set({ pull: [2, 2, 0, 0, 0, 0, 0, 0] }), false);
+  assert.equal(r.cx, cx);
+  assert.deepEqual(r.pull, [0, 0, 0, 0, 0, 0, 0, 0]);
+});
+
+test('dragged corners land where they are put, with straight sides', () => {
+  const pull = [0.1, 0.05, -0.05, 0.1, 0, 0, 0.08, -0.12];
+  const r = new Recursion({ aspect: 1.5, sx: 0.5, sy: 0.6, angle: 0, fx: 0.05, fy: 0, pull });
+  r.frameCorners().forEach(([x, y], i) => {
+    const [sx, sy] = [[-1, -1], [1, -1], [1, 1], [-1, 1]][i];
+    close(x, r.fx + 0.5 * (sx * 0.75 + pull[i * 2]), 1e-9);
+    close(y, r.fy + 0.6 * (sy * 0.5 + pull[i * 2 + 1]), 1e-9);
+  });
+});
+
+test('paint in front of the centre is solid at rest and gone a layer later', () => {
+  const { view } = setup();
+  const solid = () => view.onLayer(view.locate(200, 100), 0).solid;
+  close(solid(), 1);
+  view.travel(0.999);
+  assert.ok(solid() < 0.001);
 });
 
 test('a copy that shares an edge with the picture has its limit on that edge', () => {

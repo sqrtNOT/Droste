@@ -1,4 +1,4 @@
-import { MAX_LAYERS, Recursion, View } from './recursion.js';
+import { MAX_LAYERS, NO_PULL, Recursion, View } from './recursion.js';
 import { BLENDS, Doc, copyCanvas, makeCanvas, makeCopySheet, makeSheet } from './document.js';
 import { History } from './history.js';
 import { Renderer } from './renderer.js';
@@ -12,6 +12,7 @@ import { PRESETS, previewBrush } from './brushes.js';
 import { REACH_ALL, outlineOnLayers } from './reach.js';
 import { matchArea } from './pixels.js';
 import { DEMO_FRAME, paintDemo } from './demo.js';
+import { SHORTCUTS, ariaKeys, caps, comboOf, find, show } from './shortcuts.js';
 import * as files from './files.js';
 
 const $ = (id) => document.getElementById(id);
@@ -44,6 +45,7 @@ const app = {
     sampleAll: true,
     twist: 0,
     keepShape: true, // resize the nested copy in proportion
+    corners: 'size', // what dragging a corner of the copy does: 'size' or 'free'
     speed: 0.4,
     aimCursor: false,
     feather: 0,
@@ -116,7 +118,7 @@ function frame(now) {
 }
 
 function readout() {
-  let text = `Depth ${view.depth.toFixed(2)}`;
+  let text = `Depth ${(Math.round(view.depth * 100) / 100 + 0).toFixed(2)}`;
   if (tools.hover) {
     const loc = view.locate(...tools.hover);
     const k = loc && innermost(loc);
@@ -204,13 +206,11 @@ function centre() {
 
 // ---- aiming at a layer ----------------------------------------------------
 
-/** Innermost layer under a point, allowing for a hidden or closed copy. */
+/** Innermost layer under a point. With the copy hidden there is only one. */
 function innermost(loc) {
-  const k = view.innermost(loc);
-  if (!doc.closed) return k;
+  if (!doc.single) return view.innermost(loc);
   const p = view.onLayer(loc, 0);
-  if (!recursion.contains(p.x, p.y)) return null;
-  return doc.copy.visible ? Math.max(0, k) : 0;
+  return recursion.contains(p.x, p.y) ? 0 : null;
 }
 
 const aimKey = () => (OUTLINES.includes(state.tool) || state.tool === 'wand' ? 'select' : state.tool);
@@ -223,15 +223,16 @@ function layerAt(loc, radius = 0) {
   const inner = innermost(loc) ?? 0;
   const { active, surface } = doc;
   if (active.kind === 'paint' && doc.isFront(active) && surface === active.canvas) {
-    const last = doc.closed ? 0 : inner - Math.min(MAX_LAYERS, recursion.slack + 5);
+    const last = doc.single ? 0 : inner - Math.min(MAX_LAYERS, recursion.slack + 5);
     for (let k = last; k < inner; k++) {
       const p = view.onLayer(loc, k);
+      if (doc.crowding * (1 - p.solid) > 0.5) continue;
       if (doc.alphaAt(doc.front, ...doc.toPixel(p.x, p.y)) > 40) return k;
     }
   }
   // A brush much bigger than a tiny copy is meant for something larger.
   let k = inner;
-  while (k > (doc.closed ? 0 : -Infinity) && view.onLayer(loc, k).scale * radius > 0.5) k -= 1;
+  while (k > (doc.single ? 0 : -Infinity) && view.onLayer(loc, k).scale * radius > 0.5) k -= 1;
   return k;
 }
 
@@ -450,6 +451,37 @@ function eraseSelection() {
   app.edited();
 }
 
+// The clipboard keeps the pixels here, and only a note in the system's, so that
+// pasting puts them back exactly where they were.
+const CLIP_NOTE = 'Part of a picture from Droste Studio';
+let clip = null;
+
+/** True if the keyboard is meant for the picture rather than some text. */
+const forPicture = (e) => !e.target.closest?.('input[type="text"], textarea, dialog[open]')
+  && !document.querySelector('dialog[open]') && !tools.gesture;
+
+function copyPicked(e) {
+  if (!forPicture(e) || !doc.surface) return false;
+  settle();
+  clip = doc.picked(doc.surface);
+  e.clipboardData.setData('text/plain', CLIP_NOTE);
+  e.preventDefault();
+  app.notify(doc.selection ? 'Selection copied.' : 'Sheet copied.', 2);
+  resume();
+  return true;
+}
+
+function pasteClip() {
+  if (clip.width !== doc.w || clip.height !== doc.h) {
+    placePicture(copyCanvas(clip), 'Pasted');
+    return;
+  }
+  settle();
+  doc.insert(makeSheet(doc.w, doc.h, { name: 'Pasted', canvas: copyCanvas(clip) }));
+  app.edited();
+  resume();
+}
+
 /** Copy the selected part of the active sheet onto a sheet of its own. */
 function liftSelection() {
   if (!editable()) return;
@@ -465,6 +497,13 @@ function settle() {
   if (!transform.active) return;
   transform.commit();
   app.edited();
+}
+
+/** With the Transform tool still chosen, pick up whatever is there now. */
+function resume() {
+  if (state.tool !== 'transform' || transform.active) return;
+  if (doc.active.kind === 'paint' && doc.active.visible) transform.begin();
+  app.invalidate();
 }
 
 function startTransform() {
@@ -490,15 +529,22 @@ function placePicture(canvas, name) {
 
 app.frameEdited = (before) => {
   const after = recursion.params();
-  const put = ({ fx, fy, sx, sy, angle }) => {
-    recursion.set({ fx, fy, sx, sy, angle });
-    view.normalize();
+  const put = ({ twist, ...frame }) => {
+    recursion.set(frame);
+    settleView();
     syncFrame();
   };
+  settleView();
   if (JSON.stringify(before) === JSON.stringify(after)) return;
   doc.record(0, () => put(before), () => put(after));
   app.edited();
 };
+
+/** Tidy the view after the nesting changed under it. */
+function settleView() {
+  if (!recursion.uneven && !recursion.tilted) view.square();
+  view.normalize();
+}
 
 function step(direction) {
   if (tools.gesture) return;
@@ -533,11 +579,6 @@ const AIM_HELP = {
   across: 'Works on whichever layer is under each part of the stroke.',
   big: 'Always works on the big picture, never the copies inside it.',
 };
-const TOOL_KEYS = {
-  h: 'pan', f: 'frame', b: 'brush', e: 'eraser', s: 'clone', r: 'smudge', g: 'fill', i: 'pick',
-  l: 'lasso', m: 'box', o: 'ellipse', w: 'wand', v: 'transform', k: 'slice',
-};
-
 Object.defineProperty(app, 'brush', { get: () => state.brushes[state.tool] });
 
 function press(attribute, value) {
@@ -562,7 +603,7 @@ function setTool(tool) {
   if (tool === 'transform') startTransform();
   if (tool === 'frame') {
     setTab('nesting');
-    app.notify(`Drag the frame to move the copy, a corner to resize it, a side to stretch it, or the knob to turn it.${state.twist ? ' The twist is paused while you do.' : ''}`, 6);
+    app.notify(`Drag inside to move the copy, a corner to resize it. To move one corner on its own, hold Ctrl or choose Moves it freely.${state.twist ? ' The spiral is paused while you do.' : ''}`, 7);
   } else if (tool !== 'pan') {
     setTab('paint');
   }
@@ -576,7 +617,7 @@ function setTab(tab) {
   document.querySelectorAll('[data-page]').forEach((el) => { el.hidden = el.dataset.page !== tab; });
 }
 
-/** Frames and transforms are edited flat, so the twist steps aside for them. */
+/** Frames and transforms are edited flat, so the spiral steps aside for them. */
 function applyTwist() {
   const flat = state.tool === 'frame' || state.tool === 'transform';
   const twist = flat ? 0 : state.twist;
@@ -663,11 +704,19 @@ bindState('tint', 'tint');
 bindState('outline', 'outline');
 bindState('limit', 'limit');
 bindState('background', 'background');
-bind('twist', () => state.twist, (v) => {
-  state.twist = v;
+let lastTwist = 1;
+
+function setTwist(twist) {
+  state.twist = Math.max(-3, Math.min(3, twist));
+  if (state.twist) lastTwist = state.twist;
   if (state.tool === 'frame' || state.tool === 'transform') setTool('pan');
   applyTwist();
-}, (v) => (v === 0 ? 'Off' : signed(v)));
+  refreshControls();
+  if (changed) scheduleAutosave();
+  app.invalidate();
+}
+
+const toggleTwist = () => setTwist(state.twist ? 0 : lastTwist);
 
 /** Set one side of the copy, taking the other along if they are linked. */
 function sizeCopy(side, other, value) {
@@ -684,8 +733,24 @@ const frameControls = [
   bind('fx', () => (recursion.fx / recursion.aspect) * 100, (v) => recursion.set({ fx: (v / 100) * recursion.aspect }), (v) => `${signed(v)}%`),
   bind('fy', () => recursion.fy * 100, (v) => recursion.set({ fy: v / 100 }), (v) => `${signed(v)}%`),
 ];
-const syncFrame = () => frameControls.forEach((show) => show());
+const syncFrame = () => {
+  frameControls.forEach((show) => show());
+  $('straighten').disabled = !recursion.pulled;
+};
 app.syncFrame = syncFrame;
+
+function straighten() {
+  const before = recursion.params();
+  recursion.set({ pull: NO_PULL });
+  syncFrame();
+  app.frameEdited(before);
+}
+
+function setCorners(how) {
+  state.corners = how;
+  if (state.tool !== 'frame') setTool('frame');
+  refreshControls();
+}
 
 /** Make a whole slider drag one undo step, from the value it started at. */
 function asOneStep(id, read, record) {
@@ -713,6 +778,7 @@ $('sheet-blend').addEventListener('change', (e) => {
   app.edited();
 });
 $('sheet-lock').addEventListener('change', (e) => {
+  if (doc.active.kind !== 'paint') return;
   doc.setProp(doc.active, 'lockAlpha', e.target.checked);
   app.edited();
 });
@@ -722,6 +788,10 @@ function refreshControls() {
   const aim = state.aims[aimKey()];
   press('aim', aim);
   press('combine', state.combine);
+  press('corners', state.corners);
+  press('twist', String(state.twist));
+  $('spiral').setAttribute('aria-pressed', state.twist !== 0);
+  $('straighten').disabled = !recursion.pulled;
   $('taper-row').hidden = aim !== 'across' || !STROKES.includes(state.tool);
   $('aim-help').textContent = AIM_HELP[aim] ?? '';
   document.querySelectorAll('#brushes button').forEach((b, i) => b.setAttribute('aria-pressed', i === state.preset));
@@ -817,6 +887,7 @@ const sheetsPanel = new SheetsPanel($('sheets'), doc, {
 const edit = (id, task) => $(id).addEventListener('click', () => {
   settle();
   if (task() !== false) app.edited();
+  resume();
 });
 
 function nudge(by) {
@@ -871,6 +942,10 @@ onData('aim', (aim) => {
   state.aims[aimKey()] = aim;
   refreshControls();
 });
+onData('corners', setCorners);
+onData('twist', (n) => setTwist(Number(n)));
+on('spiral', toggleTwist);
+on('straighten', straighten);
 onData('combine', (how) => {
   state.combine = how;
   refreshControls();
@@ -909,77 +984,201 @@ on('toggle-panel', () => {
   $('toggle-panel').setAttribute('aria-expanded', !hidden);
 });
 
-function command(key, shift) {
-  if (key === 'z') step(shift ? 1 : -1);
-  else if (key === 'y') step(1);
-  else if (key === 'a') selectAll();
-  else if (key === 'd') selectNone();
-  else if (key === 'i' && shift) selectInverse();
-  else if (key === 'j') {
-    settle();
-    liftSelection();
-  } else if (key === 'e') {
-    settle();
-    if (doc.mergeDown(doc.active)) app.edited();
-  } else if (key === 's') attempt(saveProject)();
-  else return false;
-  return true;
-}
+// ---- keyboard -------------------------------------------------------------
 
-window.addEventListener('pointerdown', () => document.body.classList.remove('tabbing'), true);
-window.addEventListener('keydown', (e) => {
-  if (e.key === 'Tab') document.body.classList.add('tabbing');
-  const el = e.target;
-  if (document.querySelector('dialog[open]') || el.matches('input[type="text"], select')) return;
-  const key = e.key.toLowerCase();
-  if (e.ctrlKey || e.metaKey) {
-    if (!tools.gesture && command(key, e.shiftKey)) e.preventDefault();
-    return;
-  }
-  const isRange = el.matches('input[type="range"]');
-  if (key === ' ') {
-    if (el.closest('button, input, summary')) return;
-    e.preventDefault();
-    tools.spaceHeld = true;
-  } else if (key.startsWith('arrow')) {
-    if (isRange) return;
-    e.preventDefault();
-    const [dx, dy] = { arrowleft: [-1, 0], arrowright: [1, 0], arrowup: [0, -1], arrowdown: [0, 1] }[key];
-    if (transform.active) {
-      const by = (e.shiftKey ? 10 : 1) / doc.h;
-      transform.set({ x: transform.box.x + dx * by, y: transform.box.y + dy * by });
-    } else {
-      view.pan(-40 * dx, -40 * dy);
-    }
-  } else if (key === 'enter') {
-    if (!transform.active || el.closest('button')) return;
-    setTool('pan');
-  } else if (key === 'escape') {
+const isMac = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
+const within01 = (v, least = 0) => Math.min(1, Math.max(least, Math.round(v * 100) / 100));
+
+/** What the shortcuts that are not simply buttons do; see shortcuts.js. */
+const ACTIONS = {
+  preset: (_, key) => setPreset(Number(key) - 1),
+  size(way) {
+    const slide = (id, by, most) => { state[id] = Math.min(most, Math.max(0, state[id] + by * way)); };
+    if (app.brush) {
+      const size = app.brush.size * 1.15 ** way;
+      // Small sizes move by at least the half pixel they are rounded to.
+      const next = size < 10 ? Math.round(app.brush.size * 2 + Math.sign(way) * Math.max(1, app.brush.size * 0.3)) / 2 : Math.round(size);
+      app.brush.size = Math.min(MAX_BRUSH, Math.max(1, next));
+    } else if (state.tool === 'fill') slide('tolerance', 8, 160);
+    else if (aimKey() === 'select') slide('soften', 2, 60);
+    refreshControls();
+  },
+  hardness(by) {
+    if (app.brush) app.brush.hardness = within01(app.brush.hardness + by);
+    refreshControls();
+  },
+  opacity(_, key) {
+    if (app.brush) app.brush.opacity = Number(key) / 10 || 1;
+    refreshControls();
+  },
+  aim() {
+    const key = aimKey();
+    if (!state.aims[key]) return;
+    const order = ['start', 'across', 'big'];
+    state.aims[key] = order[(order.indexOf(state.aims[key]) + 1) % 3];
+    refreshControls();
+    app.notify(AIM_HELP[state.aims[key]], 3);
+  },
+  reach() {
+    state.reach = (state.reach % REACH_ALL) + 1;
+    refreshControls();
+  },
+  lift() {
+    if (doc.selection) liftSelection();
+    else $('sheet-copy').click();
+  },
+  sheet(way) {
+    const next = doc.sheets[doc.sheets.indexOf(doc.active) + way];
+    if (next) sheetsPanel.handlers.select(next, false);
+  },
+  rename: () => sheetsPanel.renameActive(),
+  visible: () => sheetsPanel.handlers.toggle(doc.active),
+  mask() {
+    if (doc.active.mask) sheetsPanel.handlers.select(doc.active, !doc.editMask);
+    else app.notify('This sheet has no mask yet.', 3);
+  },
+  fade(by) {
+    const opacity = within01(doc.active.opacity + by);
+    doc.setProp(doc.active, 'opacity', opacity);
+    app.edited();
+  },
+  blend() {
+    if (doc.active.kind !== 'paint') return;
+    const i = BLENDS.findIndex(([value]) => value === doc.active.blend);
+    const [value, name] = BLENDS[(i + 1) % BLENDS.length];
+    doc.setProp(doc.active, 'blend', value);
+    app.edited();
+    app.notify(`Blend: ${name}`, 2);
+  },
+  zoom: (factor) => app.zoom(factor, state.aimCursor ? tools.hover : null),
+  travel: (n) => view.travel(n),
+  speed(by) {
+    state.speed = Math.min(2, Math.max(-2, Math.round((state.speed + by) * 20) / 20));
+    refreshControls();
+    app.notify(`Speed: ${signed(state.speed, 2)} layers a second`, 2);
+  },
+  tab: () => setTab(state.tab === 'paint' ? 'nesting' : 'paint'),
+  twist: (by) => setTwist(state.twist + by),
+  corners: () => setCorners(state.corners === 'free' ? 'size' : 'free'),
+  arrow(_, key, e) {
+    const [dx, dy] = { Left: [-1, 0], Right: [1, 0], Up: [0, -1], Down: [0, 1] }[key.slice(5)];
+    const far = e.shiftKey ? 10 : 1;
+    const by = far / doc.h; // pixels of the picture
+    if (transform.active) transform.set({ x: transform.box.x + dx * by, y: transform.box.y + dy * by });
+    else if (state.tool === 'frame') {
+      const before = recursion.params();
+      recursion.set({ fx: before.fx + dx * by, fy: before.fy + dy * by });
+      syncFrame();
+      app.frameEdited(before);
+    } else view.pan(-40 * far * dx, -40 * far * dy);
+  },
+  apply() {
+    if (transform.active) setTool('pan');
+  },
+  cancel() {
     if (tools.gesture) tools.abandon();
     else if (transform.active) {
       transform.cancel();
       setTool('pan');
     } else if (doc.selection) selectNone();
-  } else if (key === 'delete' || key === 'backspace') eraseSelection();
-  else if (TOOL_KEYS[key]) setTool(TOOL_KEYS[key]);
-  else if (key === 'x') swapColors();
-  else if (key === 'p') setPlaying(!app.playing);
-  else if (key === 'c') centre();
-  else if (key === '0') fit();
-  else if (key === '+' || key === '=') app.zoom(1.15, null);
-  else if (key === '-') app.zoom(1 / 1.15, null);
-  else if ((key === '[' || key === ']') && app.brush) {
-    const size = app.brush.size * (key === ']' ? 1.15 : 1 / 1.15);
-    app.brush.size = Math.min(MAX_BRUSH, Math.max(1, size < 10 ? Math.round(size * 2) / 2 : Math.round(size)));
-    refreshControls();
-  } else return;
+  },
+};
+
+function runShortcut(shortcut, e) {
+  if (shortcut.settles) settle();
+  if (shortcut.press) document.querySelector(shortcut.press).click();
+  else ACTIONS[shortcut.run](shortcut.with, comboOf(e).split('+').at(-1), e);
+  if (shortcut.settles) resume();
   app.invalidate();
+}
+
+/** Keys that a focused control needs for itself. */
+function ownKey(el, combo) {
+  if (el.matches('input[type="text"], textarea')) return true;
+  if (el.matches('select')) return !combo.startsWith('Mod+');
+  if (el.matches('input[type="range"]') && /^(Shift\+)?(Arrow|Page)/.test(combo)) return true;
+  // Once someone tabs through the page, Space and Enter work its controls.
+  return document.body.classList.contains('tabbing') && /^(Space|Enter)$/.test(combo)
+    && Boolean(el.closest('button, input, summary'));
+}
+
+window.addEventListener('pointerdown', () => document.body.classList.remove('tabbing'), true);
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab') document.body.classList.add('tabbing');
+  if (!e.key || e.defaultPrevented || document.querySelector('dialog[open]')) return;
+  const combo = comboOf(e);
+  if (ownKey(e.target, combo)) return;
+  if (combo === 'Space') {
+    e.preventDefault();
+    tools.spaceHeld = true;
+    app.invalidate();
+    return;
+  }
+  const shortcut = find(combo);
+  if (!shortcut || shortcut.native) return;
+  e.preventDefault();
+  if ((e.repeat && !shortcut.repeats) || (tools.gesture && shortcut.run !== 'cancel')) return;
+  runShortcut(shortcut, e);
 });
 window.addEventListener('keyup', (e) => {
-  if (e.key === ' ') tools.spaceHeld = false;
+  if (e.key === ' ' && tools.spaceHeld) {
+    tools.spaceHeld = false;
+    e.preventDefault(); // or the button clicked last would be pressed again
+  }
   if (e.key === 'Alt') e.preventDefault(); // keeps Windows and Linux menus shut
   app.invalidate();
 });
+// Menus and boxes hand the keyboard back once they have been used.
+$('sheet-blend').addEventListener('change', () => {
+  if (!document.body.classList.contains('tabbing')) $('sheet-blend').blur();
+});
+$('color-hex').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === 'Escape') $('color-hex').blur();
+});
+
+/** Mention the keys in tooltips, and list them all in the help sheet. */
+function describeShortcuts() {
+  const hints = new Map();
+  for (const { keys, press: button, tip } of SHORTCUTS) {
+    const el = keys && document.querySelector(tip ?? button);
+    if (el) hints.set(el, [...(hints.get(el) ?? []), ...(keys.length > 2 ? [keys[0]] : keys)]);
+  }
+  for (const [el, keys] of hints) {
+    const holder = el.closest('label') ?? el;
+    const text = holder.title || (el.closest('.tools') ? el.textContent.trim() : '');
+    const shown = keys.map((k) => show(k, isMac)).join(' or ');
+    holder.title = text ? `${text} (${shown})` : shown;
+    el.setAttribute('aria-keyshortcuts', ariaKeys(keys, isMac));
+  }
+  const groups = Map.groupBy(SHORTCUTS, (s) => s.group);
+  $('help-keys').append(...[...groups].map(([name, list]) => {
+    const section = document.createElement('section');
+    const title = document.createElement('h3');
+    title.textContent = name;
+    const table = document.createElement('dl');
+    for (const shortcut of list) {
+      const term = document.createElement('dt');
+      term.textContent = shortcut.label;
+      const keys = document.createElement('dd');
+      for (const text of caps(shortcut, isMac)) {
+        const cap = document.createElement('kbd');
+        cap.textContent = text;
+        keys.append(cap);
+      }
+      const row = document.createElement('div');
+      row.append(term, keys);
+      table.append(row);
+    }
+    section.append(title, table);
+    return section;
+  }));
+}
+describeShortcuts();
+on('help', () => $('help-dialog').showModal());
+$('help-dialog').addEventListener('click', (e) => {
+  if (e.target === $('help-dialog')) $('help-dialog').close(); // the backdrop
+});
+
 window.addEventListener('blur', () => { tools.spaceHeld = false; });
 
 // ---- documents ------------------------------------------------------------
@@ -988,8 +1187,8 @@ function openDocument(width, height, sheets, frameParams, isNew = true) {
   if (transform.active) transform.close();
   app.pause();
   app.cloneSource = null;
-  recursion.set({ aspect: width / height });
-  recursion.set({ ...frameParams, twist: state.twist });
+  recursion.set({ aspect: width / height, pull: NO_PULL });
+  recursion.set({ pull: NO_PULL, ...frameParams, twist: state.twist });
   doc.load(width, height, sheets);
   changed = !isNew;
   view.reset();
@@ -1001,7 +1200,7 @@ function openDocument(width, height, sheets, frameParams, isNew = true) {
 function openDemo() {
   state.twist = 0;
   state.outline = false;
-  recursion.set({ aspect: 4 / 3, ...DEMO_FRAME });
+  recursion.set({ aspect: 4 / 3, pull: NO_PULL, ...DEMO_FRAME });
   const { scene, front } = paintDemo(recursion);
   const { width: w, height: h } = scene;
   openDocument(w, h, [
@@ -1055,7 +1254,7 @@ const FRAME = ['fx', 'fy', 'sx', 'sy', 'angle'];
 const SAVED = ['twist', 'speed', 'feather', 'outline', 'background', 'color', 'other'];
 
 const packProject = () => files.pack(doc, {
-  frame: Object.fromEntries(FRAME.map((k) => [k, recursion[k]])),
+  frame: { ...Object.fromEntries(FRAME.map((k) => [k, recursion[k]])), pull: recursion.pull },
   settings: Object.fromEntries(SAVED.map((k) => [k, state[k]])),
 });
 
@@ -1077,7 +1276,8 @@ async function openPacked(project) {
     if (typeof value === 'string' && !/^#[0-9a-f]{6}$/i.test(value)) continue;
     state[key] = value;
   }
-  openDocument(width, height, sheets, Object.fromEntries(FRAME.map((k) => [k, f[k]])), false);
+  const pull = Array.isArray(f.pull) && f.pull.length === 8 && f.pull.every(Number.isFinite) ? f.pull : NO_PULL;
+  openDocument(width, height, sheets, { ...Object.fromEntries(FRAME.map((k) => [k, f[k]])), pull }, false);
   setColor(state.color);
 }
 
@@ -1156,7 +1356,7 @@ async function saveLoop() {
   const speed = Math.abs(state.speed) < 0.05 ? 0.4 : state.speed;
   const seconds = 1 / Math.abs(speed);
   const button = $('save-loop');
-  const was = { v0x: view.v0x, v0y: view.v0y, m: view.m, layer: view.layer };
+  const was = { u: view.u, layer: view.layer };
   app.pause();
   app.recording = true;
   button.setAttribute('aria-busy', 'true');
@@ -1192,7 +1392,24 @@ for (const [id, use] of [['file-open', openFile], ['file-place', addFile]]) {
     await use(file);
   }));
 }
-window.addEventListener('paste', attempt((e) => addFile(e.clipboardData?.files[0])));
+window.addEventListener('copy', copyPicked);
+window.addEventListener('cut', (e) => {
+  if (!forPicture(e) || !editable()) return;
+  if (!doc.selection) {
+    app.notify('Select an area to cut first.');
+    return;
+  }
+  if (copyPicked(e)) {
+    eraseSelection();
+    resume();
+  }
+});
+window.addEventListener('paste', attempt(async (e) => {
+  if (!forPicture(e)) return;
+  const [file] = e.clipboardData?.files ?? [];
+  if (file) await addFile(file);
+  else if (clip && e.clipboardData?.getData('text/plain') === CLIP_NOTE) pasteClip();
+}));
 const hasFiles = (e) => e.dataTransfer?.types.includes('Files');
 window.addEventListener('dragover', (e) => {
   if (!hasFiles(e)) return;
@@ -1258,7 +1475,7 @@ async function start() {
       // An unreadable autosave is not worth interrupting anyone for.
     }
   }
-  app.notify('Paint anywhere, even on the picture inside the picture. Scroll to fall in.', 7);
+  app.notify('Paint anywhere, even on the picture inside the picture. Scroll to fall in, or press ? for every shortcut.', 7);
 }
 
 start().catch((error) => {

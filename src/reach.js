@@ -32,6 +32,7 @@ export function addresses(view, loc, { aim, layer, reach = 1, radius, texel }) {
     for (let j = 0; j < count; j++) {
       const p = view.onLayer(loc, layer - j);
       if (j > 0 && p.scale * radius < texel * 0.3) break;
+      if (!(p.scale * radius < 50)) continue; // at or beyond the horizon
       out.push({ k: layer - j, ...p });
     }
     return out;
@@ -76,10 +77,9 @@ export function outlineOnLayers(view, points, { aim, layer, texel }) {
     locs.push(loc);
   }
   if (locs.length < 3) return [];
-  const on = (k) => locs.map((loc) => {
-    const p = view.onLayer(loc, k);
-    return [p.x, p.y];
-  });
+  const on = (k) => locs.map((loc) => view.onLayer(loc, k))
+    .filter((p) => p.scale < Infinity)
+    .map((p) => [p.x, p.y]);
   if (aim !== 'across') return [on(layer)];
 
   const xs = points.map((p) => p[0]);
