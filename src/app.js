@@ -1,4 +1,4 @@
-import { MAX_LAYERS, NO_PULL, Recursion, View } from './recursion.js';
+import { MAX_LAYERS, MAX_MEAN, MAX_SCALE, MIN_SCALE, NO_PULL, Recursion, View } from './recursion.js';
 import { BLENDS, Doc, copyCanvas, makeCanvas, makeCopySheet, makeSheet } from './document.js';
 import { History } from './history.js';
 import { Renderer } from './renderer.js';
@@ -10,9 +10,10 @@ import { SheetsPanel } from './sheets-panel.js';
 import { ColorPicker } from './color.js';
 import { PRESETS, previewBrush } from './brushes.js';
 import { REACH_ALL, outlineOnLayers } from './reach.js';
-import { matchArea } from './pixels.js';
+import { matchArea, opaqueBox } from './pixels.js';
 import { DEMO_FRAME, paintDemo } from './demo.js';
 import { SHORTCUTS, ariaKeys, caps, comboOf, find, show } from './shortcuts.js';
+import { setUpExport } from './exporter.js';
 import * as files from './files.js';
 
 const $ = (id) => document.getElementById(id);
@@ -55,14 +56,13 @@ const app = {
     background: '#131c23',
   },
   playing: false,
-  recording: false,
   cloneSource: null,
   recursion: new Recursion({ aspect: 4 / 3, ...DEMO_FRAME }),
 };
 const { state, recursion } = app;
 const history = new History();
-const view = new View(recursion);
 const doc = new Doc(recursion, history);
+const view = new View(recursion, doc);
 const painter = new Painter(doc);
 const transform = new Transform(doc);
 Object.assign(app, { view, doc, painter, transform, history });
@@ -98,7 +98,6 @@ function frame(now) {
   pending = false;
   const dt = Math.min(0.05, (now - lastTime) / 1000);
   lastTime = now;
-  if (app.recording) return;
   if (app.playing) {
     view.travel(state.speed * dt);
     app.invalidate();
@@ -129,7 +128,7 @@ function readout() {
 
 function resize() {
   const { clientWidth: w, clientHeight: h } = $('stage');
-  if (!w || !h || app.recording) return;
+  if (!w || !h) return;
   const dpr = window.devicePixelRatio || 1;
   for (const c of [$('view'), $('overlay')]) {
     c.width = Math.round(w * dpr);
@@ -206,11 +205,14 @@ function centre() {
 
 // ---- aiming at a layer ----------------------------------------------------
 
+/** Is this on the picture? A round one has its corners back when it is alone. */
+const onPicture = ({ x, y }) => (doc.single
+  ? Math.abs(x) <= recursion.aspect / 2 && Math.abs(y) <= 0.5 : recursion.contains(x, y));
+
 /** Innermost layer under a point. With the copy hidden there is only one. */
 function innermost(loc) {
   if (!doc.single) return view.innermost(loc);
-  const p = view.onLayer(loc, 0);
-  return recursion.contains(p.x, p.y) ? 0 : null;
+  return onPicture(view.onLayer(loc, 0)) ? 0 : null;
 }
 
 const aimKey = () => (OUTLINES.includes(state.tool) || state.tool === 'wand' ? 'select' : state.tool);
@@ -309,6 +311,7 @@ app.setCloneSource = (q) => {
 
 app.edited = () => {
   changed = true;
+  view.normalize(); // the nested copy may be back
   refreshDocument();
   scheduleAutosave();
   app.invalidate();
@@ -327,7 +330,7 @@ app.pickArea = (q, tool, e) => {
   const target = aimAt(q);
   if (!target) return;
   const p = view.onLayer(target.loc, target.layer);
-  if (!recursion.contains(p.x, p.y)) return;
+  if (!onPicture(p)) return;
   const source = state.sampleAll || !doc.surface ? doc.merged() : doc.surface;
   const { data } = source.getContext('2d').getImageData(0, 0, doc.w, doc.h);
   const [x, y] = doc.toPixel(p.x, p.y).map(Math.floor);
@@ -451,6 +454,40 @@ function eraseSelection() {
   app.edited();
 }
 
+/** Keep only the box around the selection. The nested copy stays where it is. */
+function cropToSelection() {
+  if (!doc.selection) {
+    app.notify('Select the part of the picture to keep first.');
+    return;
+  }
+  const { data } = doc.selection.getContext('2d').getImageData(0, 0, doc.w, doc.h);
+  const { x0, y0, x1, y1 } = opaqueBox(data, doc.w, doc.h);
+  const [w, h] = [x1 - x0, y1 - y0];
+  if (Math.min(w, h) < 16) {
+    app.notify('That is too small to crop to.');
+    return;
+  }
+  if (w === doc.w && h === doc.h) return;
+  const was = { aspect: recursion.aspect, ...recursion.params() };
+  const width = recursion.sx * doc.w;
+  const now = recursion.cropped({ x: x0 / doc.w, y: y0 / doc.h, w: w / doc.w, h: h / doc.h });
+  doc.crop({ x: x0, y: y0, w, h }, (isCut) => {
+    const { twist, ...frame } = isCut ? now : was;
+    recursion.set({ aspect: frame.aspect, pull: NO_PULL });
+    // A copy bigger than what is left of the picture cannot stay.
+    if (!recursion.set(frame)) recursion.set({ ...frame, ...NEW_FRAME, pull: NO_PULL });
+    app.cloneSource = null;
+    tools.lastEnd = null;
+    view.reset();
+    syncFrame();
+  });
+  const moved = Math.hypot(recursion.fx - now.fx, recursion.fy - now.fy) * h > 1;
+  if (moved || width - recursion.sx * w > 1) {
+    app.notify('The nested copy did not fit in what is left, so it was moved or made smaller.');
+  }
+  app.edited();
+}
+
 // The clipboard keeps the pixels here, and only a note in the system's, so that
 // pasting puts them back exactly where they were.
 const CLIP_NOTE = 'Part of a picture from Droste Studio';
@@ -503,6 +540,7 @@ function settle() {
 function resume() {
   if (state.tool !== 'transform' || transform.active) return;
   if (doc.active.kind === 'paint' && doc.active.visible) transform.begin();
+  refreshControls();
   app.invalidate();
 }
 
@@ -515,19 +553,26 @@ function startTransform() {
 function placePicture(canvas, name) {
   settle();
   const sheet = makeSheet(doc.w, doc.h, { name });
-  doc.insert(sheet);
+  history.group(() => {
+    doc.insert(sheet);
+    doc.select(null);
+  });
+  const added = history.past.at(-1);
   transform.place(canvas, canvas.width, canvas.height, () => {
-    history.undo();
+    history.withdraw(added);
     app.edited();
   });
-  if (doc.selection) doc.select(null);
+  app.edited();
   setTool('transform');
+  refreshDocument();
   app.notify('Drag the picture into place, then press Enter.', 6);
 }
 
 // ---- undo -----------------------------------------------------------------
 
 app.frameEdited = (before) => {
+  recursion.level();
+  syncFrame();
   const after = recursion.params();
   const put = ({ twist, ...frame }) => {
     recursion.set(frame);
@@ -663,7 +708,10 @@ function bind(id, get, set, format = String) {
 
 const percent = (v) => `${Math.round(v * 100)}%`;
 const signed = (v, digits = 0) => `${v > 0 ? '+' : ''}${v.toFixed(digits)}`;
-const bindState = (id, key, format) => bind(id, () => state[key], (v) => { state[key] = v; }, format);
+const bindState = (id, key, format) => bind(id, () => state[key], (v) => {
+  state[key] = v;
+  if (SAVED.includes(key)) settingEdited();
+}, format);
 const bindBrush = (id, key, format) => bind(id, () => app.brush?.[key], (v) => { app.brush[key] = v; }, format);
 
 // The size slider is stretched so that small brushes get most of its length.
@@ -712,7 +760,7 @@ function setTwist(twist) {
   if (state.tool === 'frame' || state.tool === 'transform') setTool('pan');
   applyTwist();
   refreshControls();
-  if (changed) scheduleAutosave();
+  settingEdited();
   app.invalidate();
 }
 
@@ -720,8 +768,15 @@ const toggleTwist = () => setTwist(state.twist ? 0 : lastTwist);
 
 /** Set one side of the copy, taking the other along if they are linked. */
 function sizeCopy(side, other, value) {
-  const both = state.keepShape ? { [other]: (recursion[other] * value) / recursion[side] } : null;
-  recursion.set({ [side]: value, ...both });
+  if (state.keepShape) {
+    // Both stop where either has to, or the proportions would be lost.
+    const k = recursion[other] / recursion[side];
+    const most = Math.min(MAX_SCALE / k, MAX_MEAN / Math.sqrt(k));
+    const size = Math.max(MIN_SCALE / k, Math.min(value, most));
+    recursion.set({ [side]: size, [other]: size * k });
+  } else {
+    recursion.set({ [side]: value });
+  }
   syncFrame();
 }
 
@@ -744,6 +799,13 @@ function straighten() {
   recursion.set({ pull: NO_PULL });
   syncFrame();
   app.frameEdited(before);
+}
+
+function setRound(round) {
+  const before = recursion.params();
+  recursion.set({ round });
+  app.frameEdited(before);
+  refreshControls();
 }
 
 function setCorners(how) {
@@ -785,10 +847,14 @@ $('sheet-lock').addEventListener('change', (e) => {
 
 function refreshControls() {
   controls.forEach((show) => show());
+  // Undo also cancels a transform, which is not in the history yet.
+  $('undo').disabled = history.past.length === 0 && !transform.active;
+  $('redo').disabled = history.future.length === 0;
   const aim = state.aims[aimKey()];
   press('aim', aim);
   press('combine', state.combine);
   press('corners', state.corners);
+  press('shape', recursion.round ? 'round' : 'rectangle');
   press('twist', String(state.twist));
   $('spiral').setAttribute('aria-pressed', state.twist !== 0);
   $('straighten').disabled = !recursion.pulled;
@@ -803,8 +869,6 @@ function refreshDocument() {
   const at = sheets.indexOf(active);
   const isPaint = active.kind === 'paint';
   sheetsPanel.render();
-  $('undo').disabled = history.past.length === 0;
-  $('redo').disabled = history.future.length === 0;
   $('sheet-copy').disabled = !isPaint;
   $('sheet-merge').disabled = !isPaint || sheets[at - 1]?.kind !== 'paint';
   $('sheet-delete').disabled = !isPaint;
@@ -827,6 +891,7 @@ function setColor(color) {
   picker.set(color);
   $('color-main').style.background = state.color;
   $('color-other').style.background = state.other;
+  settingEdited();
 }
 
 function swapColors() {
@@ -873,6 +938,7 @@ const sheetsPanel = new SheetsPanel($('sheets'), doc, {
     app.edited();
   },
   rename(sheet, name) {
+    settle();
     doc.setProp(sheet, 'name', name);
     app.edited();
   },
@@ -902,7 +968,15 @@ function addSheet() {
 
 edit('sheet-add', addSheet);
 edit('sheet-copy', () => doc.duplicate(doc.active));
-edit('sheet-merge', () => doc.mergeDown(doc.active));
+edit('sheet-merge', () => {
+  const at = doc.sheets.indexOf(doc.active);
+  const hidden = doc.sheets.slice(at - 1, at + 1).find((s) => !s.visible);
+  if (hidden) {
+    app.notify(`"${hidden.name}" is hidden. Show it before merging.`);
+    return false;
+  }
+  return doc.mergeDown(doc.active);
+});
 edit('sheet-delete', () => {
   const i = doc.sheets.indexOf(doc.active);
   const rest = doc.sheets.filter((s) => s !== doc.active);
@@ -943,6 +1017,7 @@ onData('aim', (aim) => {
   refreshControls();
 });
 onData('corners', setCorners);
+onData('shape', (shape) => setRound(shape === 'round'));
 onData('twist', (n) => setTwist(Number(n)));
 on('spiral', toggleTwist);
 on('straighten', straighten);
@@ -962,6 +1037,7 @@ on('select-invert', selectInverse);
 on('selection-fill', fillSelection);
 on('selection-erase', eraseSelection);
 on('selection-lift', liftSelection);
+on('selection-crop', cropToSelection);
 on('transform-apply', () => setTool('pan'));
 on('transform-cancel', () => {
   transform.cancel();
@@ -1031,7 +1107,12 @@ const ACTIONS = {
     const next = doc.sheets[doc.sheets.indexOf(doc.active) + way];
     if (next) sheetsPanel.handlers.select(next, false);
   },
-  rename: () => sheetsPanel.renameActive(),
+  rename() {
+    // The name is typed in the list, so that has to be in view.
+    if (document.body.classList.contains('no-panel')) $('toggle-panel').click();
+    setTab('paint');
+    sheetsPanel.renameActive();
+  },
   visible: () => sheetsPanel.handlers.toggle(doc.active),
   mask() {
     if (doc.active.mask) sheetsPanel.handlers.select(doc.active, !doc.editMask);
@@ -1054,11 +1135,13 @@ const ACTIONS = {
   travel: (n) => view.travel(n),
   speed(by) {
     state.speed = Math.min(2, Math.max(-2, Math.round((state.speed + by) * 20) / 20));
+    settingEdited();
     refreshControls();
     app.notify(`Speed: ${signed(state.speed, 2)} layers a second`, 2);
   },
   tab: () => setTab(state.tab === 'paint' ? 'nesting' : 'paint'),
   twist: (by) => setTwist(state.twist + by),
+  shape: () => setRound(!recursion.round),
   corners: () => setCorners(state.corners === 'free' ? 'size' : 'free'),
   arrow(_, key, e) {
     const [dx, dy] = { Left: [-1, 0], Right: [1, 0], Up: [0, -1], Down: [0, 1] }[key.slice(5)];
@@ -1187,12 +1270,15 @@ function openDocument(width, height, sheets, frameParams, isNew = true) {
   if (transform.active) transform.close();
   app.pause();
   app.cloneSource = null;
+  tools.lastEnd = null;
   recursion.set({ aspect: width / height, pull: NO_PULL });
-  recursion.set({ pull: NO_PULL, ...frameParams, twist: state.twist });
+  recursion.set({ pull: NO_PULL, round: false, ...frameParams, twist: state.twist });
+  recursion.level();
   doc.load(width, height, sheets);
   changed = !isNew;
   view.reset();
-  setTool(state.tool === 'transform' ? 'pan' : state.tool);
+  // These two pause the spiral, and a spiral should be seen when it opens.
+  setTool(state.tool === 'transform' || (state.tool === 'frame' && state.twist) ? 'pan' : state.tool);
   refreshDocument();
   app.invalidate();
 }
@@ -1200,7 +1286,7 @@ function openDocument(width, height, sheets, frameParams, isNew = true) {
 function openDemo() {
   state.twist = 0;
   state.outline = false;
-  recursion.set({ aspect: 4 / 3, pull: NO_PULL, ...DEMO_FRAME });
+  recursion.set({ aspect: 4 / 3, pull: NO_PULL, round: false, ...DEMO_FRAME });
   const { scene, front } = paintDemo(recursion);
   const { width: w, height: h } = scene;
   openDocument(w, h, [
@@ -1254,11 +1340,12 @@ const FRAME = ['fx', 'fy', 'sx', 'sy', 'angle'];
 const SAVED = ['twist', 'speed', 'feather', 'outline', 'background', 'color', 'other'];
 
 const packProject = () => files.pack(doc, {
-  frame: { ...Object.fromEntries(FRAME.map((k) => [k, recursion[k]])), pull: recursion.pull },
+  frame: { ...Object.fromEntries(FRAME.map((k) => [k, recursion[k]])), pull: recursion.pull, round: recursion.round },
   settings: Object.fromEntries(SAVED.map((k) => [k, state[k]])),
 });
 
-async function openPacked(project) {
+/** Unpacking takes a while, so `wanted` is asked again before anything is replaced. */
+async function openPacked(project, wanted = () => true) {
   // Copies could not be stretched at first, and had a single scale.
   const { scale, ...f } = { sx: project?.frame?.scale, sy: project?.frame?.scale, ...project?.frame };
   const { width, height, sheets } = await files.unpack(project, () => {
@@ -1267,6 +1354,7 @@ async function openPacked(project) {
     scene.getContext('2d').drawImage(front, 0, 0);
     return scene;
   });
+  if (!wanted()) return false;
   if (!FRAME.every((k) => Number.isFinite(f[k]))) {
     throw new Error('This project is damaged and cannot be opened.');
   }
@@ -1277,8 +1365,9 @@ async function openPacked(project) {
     state[key] = value;
   }
   const pull = Array.isArray(f.pull) && f.pull.length === 8 && f.pull.every(Number.isFinite) ? f.pull : NO_PULL;
-  openDocument(width, height, sheets, { ...Object.fromEntries(FRAME.map((k) => [k, f[k]])), pull }, false);
-  setColor(state.color);
+  setColor(state.color); // before the document opens, so it is not taken for an edit
+  openDocument(width, height, sheets, { ...Object.fromEntries(FRAME.map((k) => [k, f[k]])), pull, round: f.round === true }, false);
+  return true;
 }
 
 async function saveProject() {
@@ -1342,41 +1431,37 @@ function scheduleAutosave() {
   }, 1500);
 }
 
+/** Settings are saved with the picture, but the untouched example is not kept. */
+function settingEdited() {
+  if (changed || saveTimer) scheduleAutosave();
+}
+
+const PNG_SIDE = 3200;
+
 async function savePng() {
   settle();
+  // The same view as on screen, drawn afresh with far more pixels.
+  const canvas = $('view');
+  const k = Math.max(1, PNG_SIDE / Math.max(canvas.width, canvas.height));
+  canvas.width = Math.round(canvas.width * k);
+  canvas.height = Math.round(canvas.height * k);
   renderer.draw(view, doc, { ...look(), tint: false, ants: false });
-  const blob = await new Promise((done) => $('view').toBlob(done, 'image/png'));
-  app.invalidate();
+  const picture = new Promise((done) => canvas.toBlob(done, 'image/png'));
+  resize(); // toBlob has already taken its copy
+  const blob = await picture;
   if (await files.saveFile('droste.png', blob)) app.notify('PNG saved.');
 }
 
-async function saveLoop() {
-  if (app.recording) return;
+const openExport = setUpExport(() => ({
+  view, doc, look: { ...look(), tint: false, ants: false }, speed: state.speed,
+}));
+
+function exportLoop() {
   settle();
-  const speed = Math.abs(state.speed) < 0.05 ? 0.4 : state.speed;
-  const seconds = 1 / Math.abs(speed);
-  const button = $('save-loop');
-  const was = { u: view.u, layer: view.layer };
+  // These two hold the spiral back, and it belongs in the film.
+  if (state.twist && !recursion.twist) setTool('pan');
   app.pause();
-  app.recording = true;
-  button.setAttribute('aria-busy', 'true');
-  button.textContent = 'Recording';
-  try {
-    const video = await files.recordCanvas($('view'), seconds, (progress) => {
-      Object.assign(view, was);
-      view.travel(progress * Math.sign(speed));
-      renderer.draw(view, doc, { ...look(), tint: false, ants: false });
-    });
-    if (await files.saveFile(`droste-loop.${video.extension}`, video.blob)) {
-      app.notify(`Loop saved: ${seconds.toFixed(1)} seconds, one layer deep.`);
-    }
-  } finally {
-    Object.assign(view, was);
-    app.recording = false;
-    button.removeAttribute('aria-busy');
-    button.textContent = 'Record loop';
-    resize();
-  }
+  openExport();
 }
 
 on('new', attempt(newDocument));
@@ -1384,7 +1469,7 @@ on('open', () => $('file-open').click());
 on('place', () => $('file-place').click());
 on('save-project', attempt(saveProject));
 on('save-png', attempt(savePng));
-on('save-loop', attempt(saveLoop));
+on('save-loop', attempt(exportLoop));
 for (const [id, use] of [['file-open', openFile], ['file-place', addFile]]) {
   $(id).addEventListener('change', attempt(async (e) => {
     const [file] = e.target.files;
@@ -1400,6 +1485,7 @@ window.addEventListener('cut', (e) => {
     return;
   }
   if (copyPicked(e)) {
+    settle(); // copying may have picked the piece up again
     eraseSelection();
     resume();
   }
@@ -1464,12 +1550,13 @@ async function start() {
   view.reset();
   new ResizeObserver(resize).observe($('stage'));
 
+  const [shown] = doc.sheets;
   const kept = await files.loadAutosave().catch(() => null);
-  // Someone who has already started drawing keeps what they drew.
-  if (kept && !changed && !tools.gesture) {
+  // Someone who has already drawn or opened something keeps that.
+  const untouched = () => !changed && !tools.gesture && doc.sheets[0] === shown;
+  if (kept && untouched()) {
     try {
-      await openPacked(kept);
-      app.notify('Your last picture is back. Choose New to start over.', 6);
+      if (await openPacked(kept, untouched)) app.notify('Your last picture is back. Choose New to start over.', 6);
       return;
     } catch {
       // An unreadable autosave is not worth interrupting anyone for.

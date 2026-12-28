@@ -53,8 +53,11 @@ export class SheetsPanel {
     pick.textContent = sheet.name;
     pick.title = sheet.kind === 'copy' ? 'Sheets above this sit in front of the nested copy' : 'Double-click to rename';
     pick.setAttribute('aria-pressed', sheet === doc.active);
-    pick.onclick = () => handlers.select(sheet, false);
-    if (sheet.kind === 'paint') pick.ondblclick = () => this.rename(li, pick, sheet);
+    // The first click draws the list anew, so no button gets a dblclick event.
+    pick.onclick = (e) => {
+      if (e.detail === 2 && sheet.kind === 'paint') this.rename(li, pick, sheet);
+      else handlers.select(sheet, false);
+    };
     li.append(pick);
 
     li.ondragstart = (e) => {

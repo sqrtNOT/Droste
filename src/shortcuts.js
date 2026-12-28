@@ -44,6 +44,7 @@ export const SHORTCUTS = [
   { group: 'Edit', label: 'Fill with the colour', keys: ['Shift+G', 'Alt+Backspace'], press: '#selection-fill', settles: true },
   { group: 'Edit', label: 'Erase the selection', keys: ['Delete', 'Backspace'], press: '#selection-erase', settles: true },
   { group: 'Edit', label: 'Selection to a new sheet', keys: ['Mod+J'], run: 'lift', tip: '#selection-lift', settles: true },
+  { group: 'Edit', label: 'Crop to the selection', keys: ['Shift+T'], press: '#selection-crop', settles: true },
 
   { group: 'Brush', label: 'Brushes 1 to 8', keys: ['1', '2', '3', '4', '5', '6', '7', '8'], run: 'preset', span: true },
   { group: 'Brush', label: 'Smaller', keys: ['['], run: 'size', with: -1, repeats: true, tip: '#size' },
@@ -98,6 +99,7 @@ export const SHORTCUTS = [
   { group: 'Nesting', label: 'Spiral on or off', keys: ['T'], press: '#spiral' },
   { group: 'Nesting', label: 'Unwind the spiral a turn', keys: [','], run: 'twist', with: -1 },
   { group: 'Nesting', label: 'Wind the spiral a turn', keys: ['.'], run: 'twist', with: 1 },
+  { group: 'Nesting', label: 'Round or rectangular copy', keys: ['D'], run: 'shape' },
   { group: 'Nesting', label: 'Corners resize or move freely', keys: ['U'], run: 'corners' },
   { group: 'Nesting', label: 'Straighten the frame', keys: ['Shift+U'], press: '#straighten' },
 
@@ -114,7 +116,7 @@ export const SHORTCUTS = [
   { group: 'File', label: 'Add a picture', keys: ['Mod+Shift+O'], press: '#place' },
   { group: 'File', label: 'Save the project', keys: ['Mod+S'], press: '#save-project' },
   { group: 'File', label: 'Save a PNG', keys: ['Mod+Shift+S'], press: '#save-png' },
-  { group: 'File', label: 'Record a loop', keys: ['Mod+Shift+E'], press: '#save-loop' },
+  { group: 'File', label: 'Export an endless zoom', keys: ['Mod+Shift+E'], press: '#save-loop' },
 
   { group: 'With the pointer', label: 'Zoom', how: ['Scroll'] },
   { group: 'With the pointer', label: 'Move the view', how: ['Space', 'drag'] },

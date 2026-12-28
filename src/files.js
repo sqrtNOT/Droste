@@ -1,4 +1,4 @@
-/** Pictures, projects and recordings: reading, writing and autosave. */
+/** Pictures and projects: reading, writing and autosave. */
 
 import { copyCanvas, makeCanvas, makeCopySheet, makeSheet } from './document.js';
 
@@ -184,7 +184,7 @@ function store(mode, run) {
 export const autosave = (project) => store('readwrite', (s) => s.put(project, KEY));
 export const loadAutosave = () => store('readonly', (s) => s.get(KEY));
 
-// ---- saving and recording ---------------------------------------------------
+// ---- saving -----------------------------------------------------------------
 
 // When published as a claude.ai artifact, saving goes through the host page.
 const hosted = window.claude?.use ? window.claude.use('downloads').catch(() => null) : null;
@@ -208,35 +208,4 @@ export async function saveFile(filename, blob) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
   return true;
-}
-
-/** Record the canvas while `step(progress)` draws each frame from 0 to 1. */
-export function recordCanvas(canvas, seconds, step) {
-  const type = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4']
-    .find((t) => window.MediaRecorder?.isTypeSupported(t));
-  if (!type || !canvas.captureStream) {
-    return Promise.reject(new Error('This browser cannot record video. Try Chrome or Firefox.'));
-  }
-  return new Promise((resolve, reject) => {
-    const stream = canvas.captureStream(60);
-    const recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 24_000_000 });
-    const chunks = [];
-    recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-    recorder.onerror = () => reject(new Error('Recording stopped unexpectedly. Try again.'));
-    recorder.onstop = () => {
-      stream.getTracks().forEach((t) => t.stop());
-      resolve({ blob: new Blob(chunks, { type }), extension: type.includes('mp4') ? 'mp4' : 'webm' });
-    };
-    step(0);
-    recorder.start();
-    let start = null;
-    const tick = (now) => {
-      start ??= now;
-      const progress = (now - start) / 1000 / seconds;
-      if (progress >= 1) return recorder.stop();
-      step(progress);
-      requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
-  });
 }

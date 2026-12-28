@@ -74,7 +74,7 @@ export function toQuad([[x0, y0], [x1, y1], [x2, y2], [x3, y3]]) {
   const area = ax * by - bx * ay;
   const g = (px * by - py * bx) / area;
   const h = (ax * py - ay * px) / area;
-  if (!(area < -1e-6 && Math.min(1 + g, 1 + h, 1 + g + h) > 0.02)) return null;
+  if (!(area < -1e-6 && Math.min(1 + g, 1 + h, 1 + g + h) > 0.005)) return null;
   return [x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1];
 }
 

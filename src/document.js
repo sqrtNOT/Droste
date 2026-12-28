@@ -99,18 +99,21 @@ export class Doc {
 
   /** Replace the whole document. Sheets are listed from the bottom up. */
   load(w, h, sheets) {
-    this.w = w;
-    this.h = h;
-    this.sheets = sheets;
+    const active = [...sheets].reverse().find((s) => s.kind === 'paint') ?? sheets[0];
+    this.history.clear();
+    this.become({ w, h, sheets, active, editMask: false, selection: null });
+  }
+
+  /** Take on other sheets, of another size. */
+  become(state) {
+    Object.assign(this, state);
+    const { w, h } = this;
     this.live.clear();
-    this.active = [...sheets].reverse().find((s) => s.kind === 'paint') ?? sheets[0];
-    this.editMask = false;
-    this.selection = null;
     this.selectionStale = true;
     this.back = makeCanvas(w, h);
     this.front = makeCanvas(w, h);
     this.scratch = makeCanvas(w, h);
-    this.history.clear();
+    this.stale = null;
     this.compose();
   }
 
@@ -144,7 +147,7 @@ export class Doc {
   clipToOutside(g, depth = 1) {
     g.beginPath();
     g.rect(0, 0, this.w, this.h);
-    this.r.frameCorners(depth, 2 / this.h).forEach((p, i) => {
+    this.r.frameOutline(depth, 2 / this.h).forEach((p, i) => {
       if (i) g.lineTo(...this.toPixel(...p));
       else g.moveTo(...this.toPixel(...p));
     });
@@ -226,11 +229,13 @@ export class Doc {
    * How far paint in front has to give way as the view passes through it, from
    * 0 to 1. The larger pictures stack theirs in front of this one, and if that
    * would hide much of it they flood the view. A thing or two hanging over the
-   * edge of the copy can stay as it is.
+   * edge of the copy can stay as it is, and so can all of it if there are no
+   * larger pictures.
    */
   get crowding() {
+    if (this.single) return 0;
     const { r } = this;
-    const key = `${r.cx},${r.cy},${r.a},${r.tilt}`;
+    const key = `${this.w},${this.h},${r.cx},${r.cy},${r.a},${r.tilt},${r.round}`;
     const moved = this.copyKey !== key;
     if (moved) {
       this.copyKey = key;
@@ -339,15 +344,39 @@ export class Doc {
     this.record(selection ? this.w * this.h * 4 : 0, () => put(was), () => put(selection));
   }
 
+  /**
+   * Cut every sheet down to a rectangle of whole pixels. `then` is told, now
+   * and whenever this is undone or redone, whether the picture is the cut one.
+   */
+  crop(rect, then) {
+    const { w, h, sheets, active, editMask, selection } = this;
+    const was = { w, h, sheets, active, editMask, selection };
+    const cut = sheets.map((s) => (s.kind === 'copy' ? s : makeSheet(rect.w, rect.h, {
+      name: s.name,
+      canvas: copyCanvas(s.canvas, rect),
+      mask: s.mask && copyCanvas(s.mask, rect),
+      opacity: s.opacity,
+      blend: s.blend,
+      visible: s.visible,
+      lockAlpha: s.lockAlpha,
+    })));
+    const now = { w: rect.w, h: rect.h, sheets: cut, active: cut[sheets.indexOf(active)], editMask, selection: null };
+    const put = (state, isCut) => {
+      then(isCut);
+      this.become(state);
+    };
+    const bytes = (w * h + rect.w * rect.h) * 4 * sheets.length;
+    this.record(bytes, () => put(was, false), () => put(now, true));
+  }
+
   /** Bake a sheet and the one under it into a single sheet. */
   mergeDown(sheet) {
     const i = this.sheets.indexOf(sheet);
     const under = this.sheets[i - 1];
     if (!under || under.kind !== 'paint' || sheet.kind !== 'paint') return false;
-    const result = makeSheet(this.w, this.h, {
-      name: under.name, opacity: under.opacity, blend: under.blend,
-    });
+    const result = makeSheet(this.w, this.h, { name: under.name, blend: under.blend });
     const g = result.canvas.getContext('2d');
+    g.globalAlpha = under.opacity;
     g.drawImage(this.flatten(under, this.all), 0, 0);
     g.globalAlpha = sheet.opacity;
     g.globalCompositeOperation = sheet.blend;

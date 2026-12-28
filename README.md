@@ -4,6 +4,8 @@ A browser painting tool for the Droste effect: a picture that contains itself, f
 
 ![One spiral brush stroke running through every layer of the picture](docs/editor.jpg)
 
+**[Try it in your browser](https://sqrtnot.github.io/droste-studio/)**, or read [the write-up](https://sqrtnot.github.io/droste-studio.html).
+
 No build step and no runtime dependencies: WebGL 2, Canvas and plain ES modules.
 
 ## Run it
@@ -22,14 +24,22 @@ Then open http://localhost:5173. `npm test` runs the engine tests (Node 20 or ne
 - **Work across layers.** A stroke can stay on the layer where it began, follow whichever layer is under the brush, or treat everything as one big picture. Strokes toward the centre shrink with the layers they cross.
 - **Select and transform.** Lasso, box, ellipse and colour wand, then move, scale, turn or flip.
 - **Any four-cornered frame.** Drag the nested copy to move it, a corner to resize it, a side to stretch it, or the knob to turn it. Pull corners one at a time to slant it or fit it to a wall, a screen or a page seen at an angle.
+- **Round copies.** Cut the copy to a circle or an ellipse for a lens, a mirror, a plate or a porthole. Crop the picture to a square first and the circle is a true one.
 - **Spiral.** Circling the centre carries you one or more layers in, as in Escher's *Print Gallery*.
 - **Always a Droste picture.** Whatever the frame and wherever you go, some layer covers every pixel. Paint in front of the centre thins out as you pass through it, so the larger pictures never bury the smaller ones.
 - **Keyboard shortcuts for everything.** Press `?` to see them.
-- **Keep your work.** The last picture is restored when you come back. Export a PNG, a seamless video loop, or a project file.
+- **Export an endless zoom** as a video, GIF or animated WebP. Pick a shape and a size, watch the preview, press Export. The last frame leads straight back to the first.
+- **Keep your work.** The last picture is restored when you come back. Export a large PNG or a project file.
 
 | A frame pulled into perspective | The same picture as a spiral |
 | --- | --- |
 | ![The nested copy placed in perspective, with a handle on each corner](docs/perspective.jpg) | ![The same picture winding into itself](docs/spiral.jpg) |
+
+An endless zoom exported from the app:
+
+![A woman with a copper bob looks through a large magnifying glass, and in the round lens is the same picture of her, for ever](docs/endless.webp)
+
+`examples/` has the project behind it, `greenhouse-lens.json`: an original character made with a local image model, with a round copy fitted to her lens. Beside it are three old pictures that contain themselves, redrawn in code (`scenes.js`) and nested with the app: the 1904 Droste cocoa tin that gave the effect its name, a Royal Baking Powder tin and the Stefaneschi triptych. Open any of the `.json` files in the app to take them apart.
 
 ## How it works
 
@@ -47,6 +57,8 @@ Then open http://localhost:5173. `npm test` runs the engine tests (Node 20 or ne
 
 **Paint in front.** The sheets above the copy are in front of it on every layer, including the endless larger ones, so paint over the centre would hide everything. The app adds up how much of the picture the larger ones hide. If it is a lot, their front paint fades with depth, by an amount that depends only on how large the layer looks, so nothing jumps when the view folds.
 
+**Exporting.** One layer of travel ends on the picture it began with, so any whole layer is a perfect loop. Frames are drawn to order, not recorded as they play, so none are dropped. WebCodecs compresses the video; the files themselves are written here: MP4, WebM, GIF (palette, dither and LZW) and animated WebP. In an MP4, playing the loop again takes almost no space, because its index points at the same frames twice.
+
 ## Layout
 
 | File | Role |
@@ -57,6 +69,8 @@ Then open http://localhost:5173. `npm test` runs the engine tests (Node 20 or ne
 | `src/stroke.js` | Pointer samples to evenly spaced dabs |
 | `src/pixels.js` | Flood fill and bounds |
 | `src/history.js` | Undo and redo |
+| `src/exporter.js` | The export window, and drawing the loop frame by frame |
+| `src/video.js`, `src/gif.js`, `src/webp.js` | Writers for each kind of file, on top of `src/bytes.js` |
 | `src/shortcuts.js` | The shortcut table behind the keys, the tooltips and the help sheet |
 | `src/document.js` | Sheets, masks, selection, compositing |
 | `src/brushes.js`, `src/painter.js` | Brush tips and strokes |
@@ -64,7 +78,7 @@ Then open http://localhost:5173. `npm test` runs the engine tests (Node 20 or ne
 | `src/renderer.js` | WebGL 2 shader and textures |
 | `src/tools.js` | Pointer gestures and on-canvas guides |
 | `src/sheets-panel.js`, `src/color.js`, `src/ruler.js` | Panel parts |
-| `src/files.js` | Pictures, projects, autosave, export |
+| `src/files.js` | Pictures, projects, autosave, saving |
 | `src/demo.js` | The example picture, painted in code |
 | `src/app.js` | State, controls and wiring |
 
@@ -103,6 +117,7 @@ On a Mac, Ctrl is Command.
 | Fill with the colour | `Shift+G` or `Alt+Backspace` |
 | Erase the selection | `Delete` or `Backspace` |
 | Selection to a new sheet | `Ctrl+J` |
+| Crop to the selection | `Shift+T` |
 | **Brush** | |
 | Brushes 1 to 8 | `1 … 8` |
 | Smaller | `[` |
@@ -150,6 +165,7 @@ On a Mac, Ctrl is Command.
 | Spiral on or off | `T` |
 | Unwind the spiral a turn | `,` |
 | Wind the spiral a turn | `.` |
+| Round or rectangular copy | `D` |
 | Corners resize or move freely | `U` |
 | Straighten the frame | `Shift+U` |
 | **Move and transform** | |
@@ -166,7 +182,7 @@ On a Mac, Ctrl is Command.
 | Add a picture | `Ctrl+Shift+O` |
 | Save the project | `Ctrl+S` |
 | Save a PNG | `Ctrl+Shift+S` |
-| Record a loop | `Ctrl+Shift+E` |
+| Export an endless zoom | `Ctrl+Shift+E` |
 | **With the pointer** | |
 | Zoom | `Scroll` |
 | Move the view | `Space + drag` |
@@ -185,4 +201,3 @@ On a Mac, Ctrl is Command.
 - The copy can span at most 97% of the picture either way; at 100% there would be nothing to zoom into in that direction.
 - Blend modes on sheets in front of the nested copy act among those sheets, not on the copy.
 - Pictures are stored at up to 3072 pixels on the long side.
-- Loops record in real time, so timing depends on the machine keeping up.

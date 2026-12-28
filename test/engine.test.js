@@ -37,6 +37,8 @@ const SHAPES = {
   'upside down': { sx: 0.5, sy: 0.35, angle: 3.1 },
   slanted: { pull: [0.2, 0, 0.2, 0, -0.1, 0, -0.1, 0] },
   perspective: { sx: 0.55, sy: 0.5, pull: [0, 0.15, 0, 0, 0, 0, 0.1, -0.2] },
+  round: { round: true, aspect: 1, scale: 0.2, fx: -0.2, fy: 0.1 },
+  'round, stretched and pulled': { round: true, sx: 0.5, sy: 0.35, pull: [0, 0.15, 0, 0, 0, 0, 0.1, -0.1] },
   flush: { sx: 0.6, sy: 0.5, angle: 0, fx: (4 / 3) * 0.2, fy: 0.25 },
 };
 const CASES = Object.entries(SHAPES).flatMap(([shape, params]) => (
@@ -174,6 +176,52 @@ test('dragged corners land where they are put, with straight sides', () => {
   });
 });
 
+test('levelling a pulled frame describes the same frame by its true size', () => {
+  for (const twist of [0, 2]) {
+    const small = [0.6, 0.45, -0.52, 0.45, -0.52, -0.3, 0.6, -0.3];
+    const r = new Recursion({ aspect: 4 / 3, sx: 0.4, sy: 0.4, angle: 0.3, pull: small, twist });
+    const before = r.frameCorners();
+    const { turn, ls } = r;
+    r.level();
+    r.frameCorners().forEach(([x, y], i) => {
+      close(x, before[i][0], 1e-9);
+      close(y, before[i][1], 1e-9);
+    });
+    close(r.turn, turn, 1e-9);
+    close(r.ls, ls, 1e-9);
+    assert.ok(r.sx < 0.1 && r.sy < 0.15);
+    const params = JSON.stringify(r.params());
+    r.level();
+    assert.equal(JSON.stringify(r.params()), params);
+  }
+});
+
+test('corners pulled back to a rectangle leave a plain frame', () => {
+  const r = new Recursion({ aspect: 1, sx: 0.4, sy: 0.4, pull: [0.2, 0.1, -0.2, 0.1, -0.2, -0.1, 0.2, -0.1] });
+  r.level();
+  assert.equal(r.pulled, false);
+  close(r.sx, 0.24);
+  close(r.sy, 0.32);
+});
+
+test('a corner can be pulled almost until the frame folds', () => {
+  // From a frame someone got stuck on, with its upper right corner coming down.
+  const at = (x, y) => [(x - 431) / 535, (y - 402.5) / 535];
+  for (const y of [329, 360, 400, 440, 480]) {
+    const corners = [at(120, 216), at(664, y), at(695, 525), at(95, 618)];
+    const pull = corners.flatMap(([cx, cy], i) => [
+      cx / 0.5 - [-1, 1, 1, -1][i] * (2 / 3), cy / 0.5 - [-1, -1, 1, 1][i] / 2,
+    ]);
+    const r = new Recursion({ aspect: 4 / 3 });
+    assert.equal(r.set({ fx: 0, fy: 0, pull }), true);
+    r.level();
+    r.frameCorners().forEach((p, i) => {
+      close(p[0], corners[i][0], 1e-6);
+      close(p[1], corners[i][1], 1e-6);
+    });
+  }
+});
+
 test('paint in front of the centre is solid at rest and gone a layer later', () => {
   const { view } = setup();
   const solid = () => view.onLayer(view.locate(200, 100), 0).solid;
@@ -213,6 +261,54 @@ test('inFrame agrees with the corners of the nested copies', () => {
     const out = [c[0][0] + (c[0][0] - mid[0]) * 0.02, c[0][1] + (c[0][1] - mid[1]) * 0.02];
     assert.ok(!r.inFrame(...out, depth));
   }
+});
+
+test('a round copy is cut to the ellipse inside its frame', () => {
+  const { r } = setup({ round: true });
+  assert.ok(r.contains(0.66, 0) && r.contains(0, -0.49));
+  assert.ok(!r.contains(0.6, 0.45)); // a corner of the picture
+  const [cx, cy] = [r.fx, r.fy];
+  for (const [x, y] of r.frameOutline()) {
+    assert.ok(r.inFrame(cx + (x - cx) * 0.999, cy + (y - cy) * 0.999));
+    assert.ok(!r.inFrame(cx + (x - cx) * 1.001, cy + (y - cy) * 1.001));
+  }
+  // Tucked in, every point moves toward the middle by the same distance.
+  const tucked = r.frameOutline(1, 0.01);
+  r.frameOutline().forEach(([x, y], i) => close(Math.hypot(x - tucked[i][0], y - tucked[i][1]), 0.01, 1e-4));
+  for (const p of r.gridOnCopy(1, 24)) assert.ok(r.inFrame(...p));
+});
+
+test('a round copy at the rim leaves no gap in the larger pictures around it', () => {
+  for (const [fx, fy] of [[0.5, 0], [0.4, 0.4], [-0.5, 0.5], [0, -0.5]]) {
+    const { r, view } = setup({ round: true, aspect: 1, scale: 0.12, angle: 0, fx, fy });
+    assert.ok(Math.hypot(r.cx * 2, r.cy * 2) < 1);
+    for (let i = 0; i < 400; i++) {
+      const loc = view.locate(((i % 20) - 9.7) * 50, (Math.floor(i / 20) - 9.7) * 37);
+      assert.notEqual(view.innermost(loc), null);
+    }
+  }
+});
+
+test('cropping keeps the copy on the same spot of the picture', () => {
+  const params = { sx: 0.2, sy: 0.3, angle: 0.4, pull: [0.05, 0, 0, 0.04, 0, 0, 0, 0] };
+  const { r } = setup(params);
+  const box = { x: 0.2, y: 0.1, w: 0.7, h: 0.8 };
+  const { aspect, ...frame } = r.cropped(box);
+  const cut = new Recursion({ aspect });
+  assert.ok(cut.set(frame));
+  const after = cut.frameCorners();
+  r.frameCorners().forEach(([x, y], i) => {
+    close((x / r.aspect + 0.5 - box.x) / box.w, after[i][0] / aspect + 0.5);
+    close((y + 0.5 - box.y) / box.h, after[i][1] + 0.5);
+  });
+});
+
+test('a copy too big for what is left after cropping keeps its proportions', () => {
+  const { r } = setup({ sx: 0.44, sy: 0.4 });
+  const box = { x: 0.3, y: 0.2, w: 0.3, h: 0.5 };
+  const cut = r.cropped(box);
+  assert.ok(Math.max(cut.sx, cut.sy) <= 0.85 + 1e-9);
+  close((cut.sx * box.w) / (cut.sy * box.h), r.sx / r.sy);
 });
 
 // ---- reaching across layers -------------------------------------------------

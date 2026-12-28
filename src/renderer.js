@@ -24,6 +24,7 @@ uniform vec2 uGapLow;    // from the limit point to the left and top edges
 uniform vec2 uGapHigh;   // and to the right and bottom ones
 uniform vec2 uMirror;    // sides where the picture carries on as a reflection
 uniform float uAspect;
+uniform bool uRound;     // the picture is cut to an ellipse
 // The nesting matrix is uSign * exp(uRate + uSpiral); see flow.js.
 uniform mat2 uNest;
 uniform mat2 uSpiral;
@@ -45,6 +46,7 @@ uniform float uHalfTurn;
 
 uniform int uLayers;
 uniform float uFirst;    // largest layer that exists
+uniform float uLast;     // and the smallest
 uniform float uCrowding; // how far paint in front gives way when passed; see document.js
 uniform float uFit;      // device pixels of a picture that fits the window
 uniform float uLayerBase;
@@ -73,7 +75,7 @@ mat2 nest(float t) {
     s = 0.5 * (up - down) / q;
   } else {
     float m = exp(min(uRate * t, 80.0));
-    float q = sqrt(-uSpiral2);
+    float q = sqrt(max(0.0, -uSpiral2)); // rounding can leave a crumb above zero
     c = m * cos(q * t);
     s = q > 1e-5 ? m * sin(q * t) / q : m * t;
   }
@@ -99,7 +101,15 @@ float depthOf(vec2 d) {
 // How far inside the picture a point is, blurred over one pixel: 0 to 1.
 // Distances are taken from the limit point, which may lie on the very edge.
 // There, going through picture coordinates would round them all to nothing.
-float cover(vec2 off, vec2 px, float soft) {
+float cover(vec2 off, mat2 du, vec2 px, float soft) {
+  if (uRound) {
+    vec2 size = vec2(0.5 * uAspect, 0.5);
+    vec2 q = (uLimit + off) / size;
+    float far = max(length(q), 1e-6);
+    vec2 slope = q / (far * size); // of the distance, which is 1 on the edge
+    float width = length(slope * du);
+    return clamp((1.0 - far + 0.5 * width) / (width + soft * length(slope)), 0.0, 1.0);
+  }
   vec2 inside = min(uGapLow + off, uGapHigh - off);
   vec2 e = clamp((inside + 0.5 * px) / (px + soft), 0.0, 1.0);
   return min(e.x, e.y);
@@ -140,7 +150,7 @@ void main() {
   if (uTwisted) {
     vec2 w = mul(uGamma, vec2(log(r), atan(z.y, z.x)));
     float t = (w.x - uLogRadius) / uRate;
-    last = max(floor(t), uFirst);
+    last = clamp(floor(t), uFirst, uLast);
     float phi = w.y - uSpin * t - uHalfTurn * last;
     mat2 e = nest(t - last) * uCircle;
     rel = e * vec2(cos(phi), sin(phi));
@@ -148,7 +158,7 @@ void main() {
     vec2 along = (uRate * rel + uSpiral * rel - uSpin * across) / uRate;
     d = mat2(along, across) * complex(mul(uGamma, vec2(z.x, -z.y) / (r * r))) * onScreen;
   } else {
-    last = max(floor(depthOf(z)), uFirst);
+    last = clamp(floor(depthOf(z)), uFirst, uLast);
     mat2 e = parity(last) * nest(-last);
     rel = e * z;
     d = e * onScreen;
@@ -167,23 +177,35 @@ void main() {
   float k = last;
   for (int i = 0; i < ${MAX_LAYERS}; i++) {
     if (k < first) break;
-    // Bring the point into perspective. Beyond the horizon there is nothing.
+    // Bring the point into perspective. Beyond the horizon there is nothing,
+    // nor on a pixel that touches it, which would blur in all that lies there.
     vec2 off = rel;
     mat2 du = d;
     bool seen = true;
     if (uSkewed) {
       float fall = 1.0 - dot(uTilt, rel);
-      seen = fall > 1e-4;
+      seen = fall > max(1e-4, length(uTilt * d));
       fall = max(fall, 1e-4);
       off = rel / fall;
       du = (mat2(fall) + outerProduct(rel, uTilt)) * d / (fall * fall);
     }
     vec2 u = uLimit + off;
     vec2 px = vec2(length(vec2(du[0].x, du[1].x)), length(vec2(du[0].y, du[1].y)));
+    // Off this layer nothing of it shows, nor of any layer further in, so there
+    // is no need to look anything up. Near a rim that is most of them.
+    float within = seen ? cover(off, du, px, 0.0) : 0.0;
+    if (within <= 0.0) {
+      sum = vec4(0.0);
+      ants = edge = rim = 0.0;
+      rel = uNest * rel;
+      d = uNest * d;
+      k -= 1.0;
+      continue;
+    }
     vec2 uv = vec2(u.x / uAspect + 0.5, u.y + 0.5);
     float lod = max(0.0, log2(px.y * uHeight) - 0.35);
 
-    // The copy built so far, clipped to its own rectangle.
+    // The copy built so far, clipped to its own shape.
     sum *= edge * uCopy;
     ants *= edge;
     if (sum.a < 0.999) sum = over(sum, tinted(sheet(uBack, uv, du, lod), k + uLayerBase));
@@ -195,14 +217,14 @@ void main() {
     if (front.a > 0.0) sum = over(tinted(front, k + uLayerBase), sum);
 
     // The mark is drawn just inside the edge, a pixel and a half wide.
-    if (uAnts >= 0.0 && max(px.x, px.y) * uHeight < 14.0 && seen && cover(off, px * 0.001, 0.0) > 0.5) {
+    if (uAnts >= 0.0 && max(px.x, px.y) * uHeight < 14.0 && cover(off, du * 0.001, px * 0.001, 0.0) > 0.5) {
       vec2 s = 1.5 * px;
       float n = chosen(u + vec2(s.x, 0.0)) + chosen(u - vec2(s.x, 0.0)) + chosen(u + vec2(0.0, s.y)) + chosen(u - vec2(0.0, s.y));
       if (chosen(u) > 0.5 && n < 3.5) ants = 1.0;
     }
 
-    edge = seen ? cover(off, px, uFeather) : 0.0;
-    rim = seen ? cover(off, px, 0.0) : 0.0;
+    edge = uFeather > 0.0 ? cover(off, du, px, uFeather) : within;
+    rim = within;
     rel = uNest * rel;
     d = uNest * d;
     k -= 1.0;
@@ -335,8 +357,11 @@ export class Renderer {
     gl.uniform1f(at.uSpin, flow.spin);
     gl.uniform1f(at.uHalfTurn, flow.halfTurn);
     gl.uniform1f(at.uAspect, r.aspect);
+    // Without a nested copy there is just the picture, to its corners.
+    gl.uniform1i(at.uRound, r.round && !doc.single);
     gl.uniform1i(at.uLayers, Math.min(MAX_LAYERS, r.slack + 7));
     gl.uniform1f(at.uFirst, doc.single ? 0 : -1e9);
+    gl.uniform1f(at.uLast, doc.single ? 0 : 1e9);
     gl.uniform1f(at.uCrowding, doc.crowding);
     gl.uniform1f(at.uFit, view.fitHeight * dpr);
     gl.uniform1f(at.uLayerBase, view.layer % 100);

@@ -107,9 +107,11 @@ export class Tools {
     const path = new StrokePath(job.brush, {
       fakePressure: !pen, seed: Math.floor(e.timeStamp) + 1, scaleAt: job.scaleAt,
     });
-    // Shift continues in a straight line from the end of the last stroke.
-    if (e.shiftKey && this.lastEnd) {
-      path.start(...this.lastEnd, 1, e.timeStamp);
+    // Shift continues in a straight line from the end of the last stroke,
+    // unless the view has left it so far behind that the line would never end.
+    const from = e.shiftKey && this.lastEnd && app.view.find(this.lastEnd);
+    if (from && Math.hypot(...from) < 60_000) {
+      path.start(...from, 1, e.timeStamp);
       path.time -= 1e6;
       app.painter.add(app.view, path.move(...q, pen ? e.pressure : 1, e.timeStamp));
     } else {
@@ -186,7 +188,7 @@ export class Tools {
     if (g.kind === 'stroke') {
       app.painter.add(app.view, g.path.end());
       app.painter.end();
-      this.lastEnd = g.last;
+      this.lastEnd = app.view.mark(...g.last);
       app.edited();
     } else if (g.kind === 'slice') {
       if (Math.hypot(g.last[0] - g.start[0], g.last[1] - g.start[1]) < 3) return;
@@ -244,13 +246,14 @@ export class Tools {
   /** The copy's edge on the big picture, following any spiral. */
   drawOutline(g) {
     const { recursion, view } = this.app;
-    const corners = recursion.frameCorners();
+    const edge = recursion.frameOutline();
+    const steps = 96 / edge.length;
     const path = new Path2D();
     let last = null;
-    for (let i = 0; i < 4; i++) {
-      const [a, b] = [corners[i], corners[(i + 1) % 4]];
-      for (let j = 0; j <= 24; j++) {
-        const t = j / 24;
+    for (let i = 0; i < edge.length; i++) {
+      const [a, b] = [edge[i], edge[(i + 1) % edge.length]];
+      for (let j = 0; j <= steps; j++) {
+        const t = j / steps;
         const p = view.fromLayer(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0);
         // A twist splits the edge where it passes into the next layer.
         const torn = last && recursion.twist && Math.hypot(p[0] - last[0], p[1] - last[1]) > 80;
@@ -294,7 +297,10 @@ export class Tools {
     const middle = mid(0, 2);
     const d = Math.hypot(top[0] - middle[0], top[1] - middle[1]) || 1;
     const knob = [0, 1].map((i) => top[i] + ((top[i] - middle[i]) / d) * 28);
-    return { corners, sides: [top, mid(1, 2), mid(2, 3), mid(3, 0)], knob };
+    // A small frame keeps to its corners, and leaves its middle to move it by.
+    const room = Math.min(...corners.map((p, i) => Math.hypot(p[0] - corners[(i + 1) % 4][0], p[1] - corners[(i + 1) % 4][1])));
+    const sides = room > KNOB * 5 ? [top, mid(1, 2), mid(2, 3), mid(3, 0)] : [];
+    return { corners, sides, top, knob, reach: Math.max(5, Math.min(KNOB + 4, room / 3)) };
   }
 
   /** Are corners being pulled one at a time, rather than resizing? */
@@ -303,8 +309,8 @@ export class Tools {
   }
 
   frameHit(q) {
-    const near = (p) => Math.hypot(p[0] - q[0], p[1] - q[1]) < KNOB + 4;
-    const { corners, sides, knob } = this.frameGrips();
+    const { corners, sides, knob, reach } = this.frameGrips();
+    const near = (p) => Math.hypot(p[0] - q[0], p[1] - q[1]) < reach;
     if (near(knob)) return { how: 'turn' };
     const corner = corners.findIndex(near);
     if (corner >= 0) return { how: 'size', sign: CORNERS[corner] };
@@ -335,10 +341,13 @@ export class Tools {
       const moves = (sign[0] === 0 || sign[0] === cx) && (sign[1] === 0 || sign[1] === cy);
       return moves ? v + (i % 2 ? y : x) : v;
     });
+    if (r.set({ pull: goal })) return;
     // A frame that would fold over goes as far that way as it can.
     const start = r.pull;
-    let step = 1;
-    for (let i = 0; i < 7 && !r.set({ pull: start.map((v, j) => v + (goal[j] - v) * step) }); i++) step /= 2;
+    const part = (t) => r.set({ pull: start.map((v, i) => v + (goal[i] - v) * t) });
+    let reached = 0;
+    for (let i = 1, step = 0.5; i <= 9; i++, step /= 2) if (part(reached + step)) reached += step;
+    this.app.notify('That is as far as this can go with the other corners where they are.', 3);
   }
 
   dragFrame(g, q, e) {
@@ -347,7 +356,7 @@ export class Tools {
     const { before: from, grab } = g;
     let [zx, zy] = app.view.toScene(...q);
     // An upright copy catches on the picture's edges, so the two can meet.
-    const reach = Math.abs(from.angle) < 0.002 && !r.pulled ? 8 / app.view.height : 0;
+    const reach = Math.abs(from.angle) < 0.002 && !r.pulled && !r.round ? 8 / app.view.height : 0;
     const snap = (v, edge) => (Math.abs(Math.abs(v) - edge) < reach ? Math.sign(v) * edge : v);
 
     if (g.how === 'move') {
@@ -412,9 +421,19 @@ export class Tools {
 
     if (state.limit || state.tool === 'frame') cross(g, view.fromScene(recursion.cx, recursion.cy), INK);
     if (state.tool === 'frame') {
-      const { corners, sides, knob } = this.frameGrips();
+      const { corners, sides, top, knob } = this.frameGrips();
+      if (recursion.round) {
+        const edge = new Path2D();
+        recursion.frameOutline().forEach((p, i) => {
+          const at = view.fromScene(...p);
+          if (i) edge.lineTo(...at);
+          else edge.moveTo(...at);
+        });
+        edge.closePath();
+        outlined(g, edge, INK);
+      }
       const stem = new Path2D();
-      stem.moveTo(...sides[0]);
+      stem.moveTo(...top);
       stem.lineTo(...knob);
       outlined(g, stem, INK);
       handles(g, corners, [...sides, knob], state.corners === 'free');

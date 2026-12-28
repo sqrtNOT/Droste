@@ -3,6 +3,15 @@
 <head>
 <meta charset="utf-8">
 <title>Droste Studio</title>
+<meta name="description" content="A browser painting tool for the Droste effect: a picture that contains itself, forever. Paint through every layer, zoom without end, and export the loop.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Droste Studio">
+<meta property="og:description" content="A browser painting tool for the Droste effect: a picture that contains itself, forever. Paint through every layer, zoom without end, and export the loop.">
+<meta property="og:url" content="https://sqrtnot.github.io/droste-studio/">
+<meta property="og:image" content="https://sqrtnot.github.io/og/droste-studio.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
 <meta name="claude:search" content="A painting and compositing studio for the Droste effect, where a picture contains itself forever. Paint on a stack of sheets with pressure brushes, eraser, clone, smudge, fill, selections, transforms and masks, and choose what sits in front of or behind the nested copy. Strokes can cross from one layer into the next. Scroll to zoom endlessly, pull the frame of the copy into any four-cornered shape or perspective, wind it all into an Escher-style spiral, work by keyboard shortcuts, and export a PNG, video loop or project. Dark slate workspace with orange accents; also called a recursive picture or infinite zoom maker.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke='%23ef7d3a' stroke-width='3'%3E%3Cpath d='M3 5h26v22H3zM12 12h12v10H12zM17 16h4v3h-4z'/%3E%3C/svg%3E">
@@ -24,7 +33,7 @@
   </div>
   <div class="group end">
     <button type="button" id="save-png">Save PNG</button>
-    <button type="button" id="save-loop" title="Records one layer of travel, which loops seamlessly">Record loop</button>
+    <button type="button" id="save-loop" title="Save an endless zoom as a video, GIF or WebP">Export loop</button>
     <button type="button" id="help" title="Every keyboard shortcut">Shortcuts</button>
     <button type="button" id="toggle-panel" aria-expanded="true" aria-controls="panel">Panel</button>
   </div>
@@ -139,6 +148,9 @@
         <button type="button" id="selection-erase">Erase</button>
         <button type="button" id="selection-lift" title="Copy to a new sheet">To sheet</button>
       </div>
+      <div class="pair two" data-for="lasso box ellipse wand">
+        <button type="button" id="selection-crop" title="Cut the whole picture down to the selection">Crop the picture</button>
+      </div>
       <div class="pair" data-for="transform">
         <button type="button" id="flip-h">Flip across</button>
         <button type="button" id="flip-v">Flip down</button>
@@ -198,6 +210,14 @@
     </section>
     <section>
       <h2>Nested copy</h2>
+      <div class="stack">
+        <h3>Shape</h3>
+        <div class="segments" role="group" aria-label="Shape of the nested copy">
+          <button type="button" data-shape="rectangle">Rectangle</button>
+          <button type="button" data-shape="round">Round</button>
+        </div>
+        <p class="help">Round fits a lens, a mirror or a plate. It is a true circle when the picture is square, which Crop the picture can make it.</p>
+      </div>
       <div class="stack">
         <h3>Dragging a corner</h3>
         <div class="segments" role="group" aria-label="What dragging a corner of the frame does">
@@ -283,6 +303,51 @@
       <button value="ok" class="main">Replace</button>
     </div>
   </form>
+</dialog>
+<dialog id="export-dialog" class="export" aria-labelledby="export-title">
+  <h2 id="export-title">Export an endless zoom</h2>
+  <div id="export-stage"></div>
+  <div class="export-side">
+    <fieldset id="export-options">
+      <div class="segments" role="group" aria-label="Format">
+        <button type="button" id="export-video" data-export-format="video">Video</button>
+        <button type="button" data-export-format="gif">GIF</button>
+        <button type="button" data-export-format="webp">WebP</button>
+      </div>
+      <p class="help" id="export-help"></p>
+      <div class="segments" role="group" aria-label="Direction">
+        <button type="button" data-export-direction="1">Zoom in</button>
+        <button type="button" data-export-direction="-1">Zoom out</button>
+      </div>
+      <label class="line"><span>Shape</span>
+        <select id="export-shape">
+          <option value="screen">As on screen</option>
+          <option value="picture">Same as the picture</option>
+          <option value="1">Square, 1:1</option>
+          <option value="0.5625">Tall, 9:16</option>
+          <option value="0.8">Portrait, 4:5</option>
+          <option value="1.7777777778">Wide, 16:9</option>
+        </select>
+      </label>
+      <label class="line"><span>Longest side</span><select id="export-size"></select></label>
+      <label class="line"><span>Frames</span><select id="export-fps"></select></label>
+      <label class="row"><span>Each layer</span><input type="range" id="export-seconds" min="0.5" max="15" step="0.1"><output for="export-seconds"></output></label>
+      <label class="line"><span>Play it</span>
+        <select id="export-times">
+          <option value="1">Once, one layer</option>
+          <option value="4" selected>4 times</option>
+          <option value="12">12 times</option>
+          <option value="40">40 times</option>
+        </select>
+      </label>
+    </fieldset>
+    <progress id="export-progress" max="1" value="0" aria-label="Export progress" hidden></progress>
+    <p class="help" id="export-status" role="status"></p>
+    <div class="actions">
+      <button type="button" id="export-close">Close</button>
+      <button type="button" id="export-go" class="main">Export</button>
+    </div>
+  </div>
 </dialog>
 <dialog id="help-dialog" class="help-sheet" aria-labelledby="help-title">
   <form method="dialog">

@@ -18,7 +18,7 @@ createServer(async (req, res) => {
   try {
     const path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
     const file = normalize(join(root, path.endsWith('/') ? `${path}index.html` : path));
-    if (!file.startsWith(root) || file.includes(`${sep}.`)) throw new Error('forbidden');
+    if (!file.startsWith(root) || file.includes(`${sep}.`, root.length - 1)) throw new Error('forbidden');
     const body = await readFile(file);
     res.writeHead(200, {
       'Content-Type': types[extname(file)] ?? 'application/octet-stream',

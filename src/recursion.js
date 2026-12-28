@@ -30,6 +30,10 @@
  *     gamma = 1 + m a / (2 pi i)
  *
  * which sends one full turn (2 pi i) to one full turn plus m layers.
+ *
+ * A round copy is placed in just the same way, by the same frame. Only what the
+ * picture is clipped to differs: the ellipse that touches its four sides, which
+ * is a circle if the picture is square.
  */
 
 import {
@@ -41,13 +45,26 @@ const TAU = Math.PI * 2;
 export const MIN_SCALE = 0.03;
 export const MAX_SCALE = 0.97;
 /** The copy's mean scale stays below this, or layers would never thin out. */
-const MAX_MEAN = 0.92;
+export const MAX_MEAN = 0.92;
+/** The horizon of a frame in perspective stays this clear of the picture. */
+const MIN_DIP = 0.001;
+/** How far a picture without its copy zooms either way, as a power of e. */
+const MAX_ALONE = 9;
 /** Hard limit on layers considered per pixel; matches the shader's loop. */
 export const MAX_LAYERS = 64;
 const MAX_SLACK = MAX_LAYERS - 7;
 /** Corners in the frame's own units, in the order they are listed everywhere. */
 const SIGNS = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
 export const NO_PULL = [0, 0, 0, 0, 0, 0, 0, 0];
+
+const ring = (n, from, radius) => Array.from({ length: n }, (_, i) => {
+  const t = ((i + from) / n) * TAU;
+  return [Math.cos(t) * radius, Math.sin(t) * radius];
+});
+/** A polygon just around the unit circle, and still inside its square. */
+const AROUND = ring(48, 0.5, 1 / Math.cos(Math.PI / 48));
+/** Points on the circle, close enough together to draw it. */
+const ROUND = ring(96, 0, 1);
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const smoothstep = (a, b, x) => {
@@ -65,12 +82,13 @@ export class Recursion {
     this.angle = 0;
     this.pull = NO_PULL; // how far each corner is dragged, x and y, in frame units
     this.twist = 0;
+    this.round = false;
     this.set(params);
   }
 
   /**
-   * Change any of aspect, fx, fy, sx, sy, angle, pull, twist and refresh the
-   * rest. `scale` sets the width and height of the copy together. Returns
+   * Change any of aspect, fx, fy, sx, sy, angle, pull, twist, round and refresh
+   * the rest. `scale` sets the width and height of the copy together. Returns
    * false, changing nothing, if the frame would fold over or spill out.
    */
   set({ scale, ...params }) {
@@ -116,17 +134,23 @@ export class Recursion {
    * Work out the nesting, moving the copy if need be so that the larger and
    * larger pictures around it cover the whole plane. That takes a limit point
    * inside the picture. It may sit right on an edge only if the copy is
-   * upright: then the picture is mirrored there, and carries on.
+   * upright: then the picture is mirrored there, and carries on. A round
+   * picture has no straight edge to mirror in.
    */
   settle() {
     const w = this.aspect / 2;
     for (let i = 0; i < 40; i++) {
       if (!this.nest()) return false;
       const { a, cx, cy } = this;
-      this.upright = !this.pulled && Math.abs(this.angle) < 1e-9;
+      this.upright = !this.round && !this.pulled && Math.abs(this.angle) < 1e-9;
       const room = this.upright ? 0 : 0.002;
       let x = clamp(cx, room - w, w - room);
       let y = clamp(cy, room - 0.5, 0.5 - room);
+      if (this.round) {
+        const k = Math.min(1, (1 - room * 2) / Math.hypot(cx / w, cy * 2));
+        x = cx * k;
+        y = cy * k;
+      }
       if (Math.abs(x - cx) + Math.abs(y - cy) < 1e-9) {
         const at = (v, edge) => (this.upright && Math.abs(Math.abs(v) - edge) < 1e-6 ? Math.sign(v) : 0);
         this.mirror = [at(cx, w), at(cy, 0.5)];
@@ -168,7 +192,7 @@ export class Recursion {
       this.a = [local[0], local[1], local[3], local[4]].map((v) => v / local[8]);
       const { a } = this;
       this.tilt = apply(invert([1 - a[0], -a[2], -a[1], 1 - a[3]]), local[6] / local[8], local[7] / local[8]);
-      const sound = SIGNS.every(([x, y]) => this.dip(x * w - c[0], y / 2 - c[1]) > 0.04);
+      const sound = SIGNS.every(([x, y]) => this.dip(x * w - c[0], y / 2 - c[1]) > MIN_DIP);
       const size = Math.sqrt(det(a));
       if (!sound || !(size > 0.02 && size <= MAX_MEAN) || norm(a) > 4) return false;
     }
@@ -176,7 +200,7 @@ export class Recursion {
     this.uneven = Math.abs(a[0] - a[3]) + Math.abs(a[1] + a[2]) > 1e-9;
     this.tilted = Math.hypot(...this.tilt) > 1e-9;
     this.flow = new Flow(a, angle);
-    this.flow.enclose(SIGNS.map(([x, y]) => this.wrap(x * w, y / 2)));
+    this.flow.enclose((this.round ? AROUND : SIGNS).map(([x, y]) => this.wrap(x * w, y / 2)));
     return true;
   }
 
@@ -226,11 +250,69 @@ export class Recursion {
 
   /** The user-editable values, for saving and undo. */
   params() {
-    const { fx, fy, sx, sy, angle, pull, twist } = this;
-    return { fx, fy, sx, sy, angle, pull, twist };
+    const { fx, fy, sx, sy, angle, pull, twist, round } = this;
+    return { fx, fy, sx, sy, angle, pull, twist, round };
   }
 
+  /**
+   * The values that keep the copy where it is once the picture is cut down to
+   * a part of it, `x`, `y`, `w`, `h`, given as shares of the whole. A copy too
+   * big for that part shrinks in proportion.
+   */
+  cropped({ x, y, w, h }) {
+    const { aspect, fx, fy, sx, sy, angle, pull, twist, round } = this;
+    const fit = Math.min(1, 0.85 / Math.max(sx / w, sy / h));
+    return {
+      aspect: (aspect * w) / h,
+      fx: ((fx / aspect + 0.5 - x) / w - 0.5) * ((aspect * w) / h),
+      fy: (fy + 0.5 - y) / h - 0.5,
+      sx: (sx / w) * fit,
+      sy: (sy / h) * fit,
+      angle,
+      pull: pull.map((v, i) => (i % 2 ? v : (v * w) / h)),
+      twist,
+      round,
+    };
+  }
+
+  /**
+   * Describe a pulled frame by the plain rectangle that fits it best, and the
+   * corners by how far they are from that. The frame itself stays put.
+   */
+  level() {
+    if (!this.pulled) return;
+    const { aspect, pull } = this;
+    const w = aspect / 2;
+    const frame = mul(rotation(this.angle), [this.sx, 0, 0, this.sy]);
+    const corners = SIGNS.map(([x, y], i) => apply(frame, x * w + pull[i * 2], y / 2 + pull[i * 2 + 1]));
+    const sum = (signs, axis) => corners.reduce((total, p, i) => total + p[axis] * signs[i], 0);
+    const middle = [0, 1].map((axis) => sum([1, 1, 1, 1], axis) / 4);
+    const across = [0, 1].map((axis) => sum([-1, 1, 1, -1], axis) / 2);
+    const down = [0, 1].map((axis) => sum([-1, -1, 1, 1], axis) / 2);
+    let angle = Math.atan2(across[1] - down[0], across[0] + down[1]);
+    if (Math.abs(angle) < 1e-9) angle = 0;
+    const [c, s] = [Math.cos(angle), Math.sin(angle)];
+    const sx = clamp((across[0] * c + across[1] * s) / aspect, MIN_SCALE, MAX_SCALE);
+    const sy = clamp(down[1] * c - down[0] * s, MIN_SCALE, MAX_SCALE);
+    // Already level: leave every digit alone, so nothing counts as edited.
+    const off = [middle[0], middle[1], sx - this.sx, sy - this.sy, Math.sin(angle - this.angle)];
+    if (off.every((v) => Math.abs(v) < 1e-9)) return;
+    const rest = corners.flatMap(([x, y], i) => {
+      const [dx, dy] = [x - middle[0], y - middle[1]];
+      return [(dx * c + dy * s) / sx - SIGNS[i][0] * w, (dy * c - dx * s) / sy - SIGNS[i][1] / 2];
+    });
+    this.set({
+      fx: this.fx + middle[0], fy: this.fy + middle[1], sx, sy, angle, pull: rest.some((v) => Math.abs(v) > 1e-9) ? rest : NO_PULL,
+    });
+  }
+
+  /** Is a point in the picture? A margin grows it, or shrinks it if negative. */
   contains(x, y, mx = 0, my = mx) {
+    if (this.round) {
+      const [w, h] = [this.aspect / 2, 0.5];
+      const grow = (mx < 0 ? Math.min : Math.max)(mx / w, my / h);
+      return Math.hypot(x / w, y / h) <= 1 + grow + 1e-9;
+    }
     return Math.abs(x) <= this.aspect / 2 + mx + 1e-9 && Math.abs(y) <= 0.5 + my + 1e-9;
   }
 
@@ -249,6 +331,17 @@ export class Recursion {
     });
   }
 
+  /** The same for the edge the copy is cut to, which may be round. */
+  frameOutline(depth = 1, tuck = 0) {
+    if (!this.round) return this.frameCorners(depth, tuck);
+    const m = this.nesting(depth);
+    return ROUND.map(([x, y]) => {
+      const at = [(x * this.aspect) / 2, y / 2];
+      const k = tuck ? Math.max(0, 1 - tuck / Math.hypot(...apply(slope3(m, ...at), ...at))) : 1;
+      return apply3(m, at[0] * k, at[1] * k);
+    });
+  }
+
   /** The map that places the copy `depth` layers in. */
   nesting(depth) {
     const { cx, cy } = this;
@@ -258,9 +351,13 @@ export class Recursion {
   /** An n by n grid of points on the picture, as they lie on a copy. */
   gridOnCopy(depth, n) {
     const m = this.nesting(depth);
-    return Array.from({ length: n * n }, (_, i) => apply3(
-      m, (((i % n) + 0.5) / n - 0.5) * this.aspect, (Math.floor(i / n) + 0.5) / n - 0.5,
-    ));
+    return Array.from({ length: n * n }, (_, i) => {
+      const x = ((i % n) + 0.5) / n - 0.5;
+      const y = (Math.floor(i / n) + 0.5) / n - 0.5;
+      // Bend the square into the disc.
+      const [kx, ky] = this.round ? [Math.sqrt(1 - 2 * y * y), Math.sqrt(1 - 2 * x * x)] : [1, 1];
+      return apply3(m, x * kx * this.aspect, y * ky);
+    });
   }
 
   wrapping() {
@@ -291,11 +388,15 @@ export class Recursion {
  * Maps screen pixels (measured from the viewport centre) to the scene, by the
  * projective map `u`. Because the scene repeats from layer to layer, the view
  * is folded back into one period after every change and never runs out of
- * floating-point range. `layer` counts the folds.
+ * floating-point range. `layer` counts the folds. A picture that `doc` shows
+ * without its copy has no next layer to fold onto: it zooms evenly whatever the
+ * shape of the copy, and only so far.
  */
 export class View {
-  constructor(recursion) {
+  constructor(recursion, doc = null) {
     this.r = recursion;
+    this.doc = doc;
+    this.alone = !!doc?.single; // as of the last `normalize`
     this.w = 800;
     this.h = 600;
     this.layer = 0;
@@ -370,17 +471,37 @@ export class View {
 
   /** Apply `m` around the limit point and turn the screen, holding (px, py). */
   move(m, turn, px, py) {
-    const { r } = this;
+    const { r, u, height } = this;
     const [x, y] = this.fromScene(px, py);
     this.put(mul3(mul3(mul3(r.fromW, widen(m)), this.toW), widen(rotation(turn))));
     const now = this.fromScene(px, py);
     this.pan(x - now[0], y - now[1]);
+    this.limit(u, height);
     this.normalize();
+  }
+
+  /** Zoom and turn the screen itself, holding (px, py), so nothing is stretched. */
+  zoomEvenly(px, py, factor, turn) {
+    const { u, height } = this;
+    const [x, y] = this.fromScene(px, py);
+    this.put(mul3(mul3(mul3(u, shift3(x, y)), widen(times(rotation(turn), 1 / factor))), shift3(-x, -y)));
+    this.limit(u, height);
+    this.normalize();
+  }
+
+  /** Go back to an earlier view if a lone picture is now zoomed too far. */
+  limit(u, height) {
+    const far = (h) => Math.abs(Math.log(h / this.fitHeight));
+    if (this.doc?.single && far(this.height) > Math.max(MAX_ALONE, far(height))) this.u = u;
   }
 
   /** Scale and optionally rotate about a scene point, which stays put. */
   zoomAbout(px, py, factor, turn = 0) {
     const { r } = this;
+    if (this.doc?.single) {
+      this.zoomEvenly(px, py, factor, turn);
+      return;
+    }
     if (r.twist || (!r.uneven && !r.tilted)) {
       this.move([1 / factor, 0, 0, 1 / factor], turn, px, py);
       return;
@@ -395,7 +516,14 @@ export class View {
   travel(n) {
     const { cx, cy, lpx, lpy, twist, flow } = this.r;
     if (twist) this.move(times(rotation(n * lpy), Math.exp(n * lpx)), 0, cx, cy);
-    else this.move(flow.exp(n), flow.halfTurn * n, cx, cy);
+    else if (this.doc?.single) this.zoomEvenly(cx, cy, Math.exp(-n * lpx), 0);
+    else {
+      // Turn the screen, but as seen at the limit point: in perspective only
+      // that ends on the half turn which `normalize` folds away.
+      const { m } = this.middle;
+      const turn = mul(mul(m, rotation(flow.halfTurn * n)), invert(m));
+      this.move(mul(flow.exp(n), turn), 0, cx, cy);
+    }
   }
 
   centerOnLimit() {
@@ -404,13 +532,39 @@ export class View {
   }
 
   normalize() {
+    const alone = !!this.doc?.single;
+    const changed = alone !== this.alone;
+    this.alone = alone;
+    if (!alone) this.foldBack();
+    // A stretched copy stretches the view on the way in; a lone picture has no use for that, and
+    // after an even zoom of one, the layer it comes back to starts square too.
+    if (changed) this.square();
+  }
+
+  foldBack() {
     const { r } = this;
     // The epsilon keeps a view sitting exactly on the boundary from flapping.
     const n = Math.floor(Math.log(this.height / this.fitHeight) / -r.lpx + 1e-9);
     if (n === 0 || !Number.isFinite(n)) return;
-    const fold = r.twist ? times(rotation(-n * r.lpy), Math.exp(-n * r.lpx)) : r.flow.power(-n);
-    this.put(mul3(mul3(r.fromW, widen(fold)), this.toW));
+    this.put(mul3(this.fold(n), this.u));
     this.layer += n;
+  }
+
+  /** What takes scene points to where they are once the view is n layers in. */
+  fold(n) {
+    const { r } = this;
+    const fold = r.twist ? times(rotation(-n * r.lpy), Math.exp(-n * r.lpx)) : r.flow.power(-n);
+    return mul3(mul3(r.fromW, widen(fold)), r.toW);
+  }
+
+  /** Note what a screen point shows, for `find` to look up later. */
+  mark(qx, qy) {
+    return { at: this.toScene(qx, qy), layer: this.layer };
+  }
+
+  /** Where a marked point is on screen now. */
+  find({ at, layer }) {
+    return this.fromScene(...apply3(this.fold(this.layer - layer), ...at));
   }
 
   /**

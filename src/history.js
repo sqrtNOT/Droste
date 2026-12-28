@@ -21,7 +21,13 @@ export class History {
   /** Treat everything recorded while `run` executes as a single step. */
   group(run) {
     const from = this.past.length;
-    run();
+    const { limit } = this;
+    this.limit = Infinity; // forgetting old steps halfway would move `from`
+    try {
+      run();
+    } finally {
+      this.limit = limit;
+    }
     const steps = this.past.splice(from);
     if (steps.length === 0) return;
     this.push({
@@ -29,6 +35,12 @@ export class History {
       undo: () => [...steps].reverse().forEach((e) => e.undo()),
       redo: () => steps.forEach((e) => e.redo()),
     });
+  }
+
+  /** Take back one step, wherever it is by now, and forget it. */
+  withdraw(entry) {
+    this.past = this.past.filter((e) => e !== entry);
+    entry.undo();
   }
 
   undo() {

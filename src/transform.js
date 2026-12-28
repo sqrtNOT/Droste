@@ -47,6 +47,7 @@ export class Transform {
       h: rect.h / doc.h,
       turn: 0,
     });
+    this.area = doc.selection && copyCanvas(doc.selection, rect);
     this.onCancel = null;
     return true;
   }
@@ -56,10 +57,13 @@ export class Transform {
     const { doc } = this;
     const { canvas } = doc.active;
     const { aspect } = doc.r;
-    const fit = Math.min(0.7 / height, (0.7 * aspect) / width);
+    // A cut-out the size of the whole picture was made to line up with it.
+    const share = width === doc.w && height === doc.h ? 1 : 0.7;
+    const fit = Math.min(share / height, (share * aspect) / width);
     this.items = [{ surface: canvas, base: makeCanvas(doc.w, doc.h), source: image, work: makeCanvas(doc.w, doc.h) }];
     this.open({ x: 0, y: 0, w: width * fit, h: height * fit, turn: 0 });
     this.fresh = true;
+    this.area = null;
     this.onCancel = onCancel;
   }
 
@@ -77,23 +81,38 @@ export class Transform {
   }
 
   update() {
-    const { doc, box } = this;
-    const sx = doc.w / doc.r.aspect;
+    const { doc } = this;
     for (const { base, source, work } of this.items) {
       const g = work.getContext('2d');
-      g.save();
       g.clearRect(0, 0, doc.w, doc.h);
       g.drawImage(base, 0, 0);
-      g.imageSmoothingQuality = 'high';
-      g.translate(...doc.toPixel(box.x, box.y));
-      g.rotate(box.turn);
-      g.scale(Math.sign(box.w) || 1, Math.sign(box.h) || 1);
-      const w = Math.abs(box.w) * sx;
-      const h = Math.abs(box.h) * doc.h;
-      g.drawImage(source, -w / 2, -h / 2, w, h);
-      g.restore();
+      this.draw(g, source);
     }
     doc.compose();
+  }
+
+  /** Draw what was lifted from the starting box where the box is now. */
+  draw(g, source) {
+    const { doc, box } = this;
+    g.save();
+    g.imageSmoothingQuality = 'high';
+    g.translate(...doc.toPixel(box.x, box.y));
+    g.rotate(box.turn);
+    g.scale(Math.sign(box.w) || 1, Math.sign(box.h) || 1);
+    const w = (Math.abs(box.w) * doc.w) / doc.r.aspect;
+    const h = Math.abs(box.h) * doc.h;
+    g.drawImage(source, -w / 2, -h / 2, w, h);
+    g.restore();
+  }
+
+  /** The selection, moved along with the piece. Null once none of it is left. */
+  movedArea() {
+    const { doc, area } = this;
+    if (!area) return null;
+    const c = makeCanvas(doc.w, doc.h);
+    const g = c.getContext('2d');
+    this.draw(g, area);
+    return opaqueBox(g.getImageData(0, 0, doc.w, doc.h).data, doc.w, doc.h) && c;
   }
 
   close() {
@@ -108,6 +127,7 @@ export class Transform {
     if (!this.active) return;
     const { doc } = this;
     const same = !this.fresh && Object.keys(this.start).every((k) => this.start[k] === this.box[k]);
+    const area = same ? null : this.movedArea();
     const items = this.close();
     if (same) {
       doc.compose();
@@ -115,7 +135,7 @@ export class Transform {
     }
     doc.history.group(() => {
       for (const { surface, work } of items) doc.replace(surface, work, doc.all);
-      doc.select(null);
+      doc.select(area);
     });
   }
 
