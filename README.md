@@ -4,7 +4,7 @@ A browser painting tool for the Droste effect: a picture that contains itself, f
 
 ![One spiral brush stroke running through every layer of the picture](docs/editor.jpg)
 
-**[Try it in your browser](https://sqrtnot.github.io/droste-studio/)**, or read [the write-up](https://sqrtnot.github.io/droste-studio.html).
+**[Try it in your browser](https://sqrtnot.github.io/Droste/)**, or read [the write-up](https://sqrtnot.github.io/droste-studio.html).
 
 No build step and no runtime dependencies: WebGL 2, Canvas and plain ES modules.
 
