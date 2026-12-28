@@ -6,6 +6,7 @@
 
 import { MAX_LAYERS } from './recursion.js';
 import { mul3 } from './flow.js';
+import { MAX_CORNERS, depthIn } from './outline.js';
 
 const VERTEX = `#version 300 es
 void main() {
@@ -25,6 +26,10 @@ uniform vec2 uGapHigh;   // and to the right and bottom ones
 uniform vec2 uMirror;    // sides where the picture carries on as a reflection
 uniform float uAspect;
 uniform bool uRound;     // the picture is cut to an ellipse
+uniform int uSides;      // or to a polygon with this many corners
+uniform vec2 uCorners[${MAX_CORNERS}]; // as seen from the limit point
+uniform float uNear;     // nothing of the polygon's edge is closer to that than this
+uniform float uFar;      // or further away than this
 // The nesting matrix is uSign * exp(uRate + uSpiral); see flow.js.
 uniform mat2 uNest;
 uniform mat2 uSpiral;
@@ -102,6 +107,28 @@ float depthOf(vec2 d) {
 // Distances are taken from the limit point, which may lie on the very edge.
 // There, going through picture coordinates would round them all to nothing.
 float cover(vec2 off, mat2 du, vec2 px, float soft) {
+  if (uSides > 0) {
+    // Most pixels are nowhere near the edge.
+    float reach = length(off);
+    float blur = length(px);
+    if (reach + blur + soft < uNear) return 1.0;
+    if (reach - blur > uFar) return 0.0;
+    // Measure in pixels, with this one in the middle.
+    mat2 toPixels = inverse(du);
+    vec2 a = toPixels * (uCorners[uSides - 1] - off);
+    float best = 1e30;
+    bool inside = false;
+    for (int i = 0; i < uSides; i++) {
+      vec2 b = toPixels * (uCorners[i] - off);
+      vec2 e = b - a;
+      vec2 gap = a - e * clamp(dot(a, e) / max(dot(e, e), 1e-12), -1.0, 0.0);
+      best = min(best, dot(gap, gap));
+      if ((a.y > 0.0) != (b.y > 0.0) && a.x - e.x * a.y / e.y > 0.0) inside = !inside;
+      a = b;
+    }
+    float depth = inside ? sqrt(best) : -sqrt(best);
+    return clamp((depth + 0.5) / (1.0 + soft / sqrt(abs(determinant(du)))), 0.0, 1.0);
+  }
   if (uRound) {
     vec2 size = vec2(0.5 * uAspect, 0.5);
     vec2 q = (uLimit + off) / size;
@@ -359,6 +386,14 @@ export class Renderer {
     gl.uniform1f(at.uAspect, r.aspect);
     // Without a nested copy there is just the picture, to its corners.
     gl.uniform1i(at.uRound, r.round && !doc.single);
+    const polygon = doc.single ? null : r.polygon;
+    gl.uniform1i(at.uSides, polygon?.length ?? 0);
+    if (polygon) {
+      const seen = polygon.map(([x, y]) => [x - r.cx, y - r.cy]);
+      gl.uniform2fv(at['uCorners[0]'], seen.flat());
+      gl.uniform1f(at.uNear, depthIn(polygon, r.cx, r.cy));
+      gl.uniform1f(at.uFar, Math.max(...seen.map((p) => Math.hypot(...p))));
+    }
     gl.uniform1i(at.uLayers, Math.min(MAX_LAYERS, r.slack + 7));
     gl.uniform1f(at.uFirst, doc.single ? 0 : -1e9);
     gl.uniform1f(at.uLast, doc.single ? 0 : 1e9);

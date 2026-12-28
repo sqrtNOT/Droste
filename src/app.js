@@ -11,6 +11,7 @@ import { ColorPicker } from './color.js';
 import { PRESETS, previewBrush } from './brushes.js';
 import { REACH_ALL, outlineOnLayers } from './reach.js';
 import { matchArea, opaqueBox } from './pixels.js';
+import { MAX_SIDES, fitInto, readShape, simplify, trace } from './outline.js';
 import { DEMO_FRAME, paintDemo } from './demo.js';
 import { SHORTCUTS, ariaKeys, caps, comboOf, find, show } from './shortcuts.js';
 import { setUpExport } from './exporter.js';
@@ -46,7 +47,7 @@ const app = {
     sampleAll: true,
     twist: 0,
     keepShape: true, // resize the nested copy in proportion
-    corners: 'size', // what dragging a corner of the copy does: 'size' or 'free'
+    corners: 'size', // what dragging a corner of the copy does: 'size', 'free' or 'points'
     speed: 0.4,
     aimCursor: false,
     feather: 0,
@@ -473,7 +474,7 @@ function cropToSelection() {
   const now = recursion.cropped({ x: x0 / doc.w, y: y0 / doc.h, w: w / doc.w, h: h / doc.h });
   doc.crop({ x: x0, y: y0, w, h }, (isCut) => {
     const { twist, ...frame } = isCut ? now : was;
-    recursion.set({ aspect: frame.aspect, pull: NO_PULL });
+    recursion.set({ aspect: frame.aspect, pull: NO_PULL, shape: 'rectangle' });
     // A copy bigger than what is left of the picture cannot stay.
     if (!recursion.set(frame)) recursion.set({ ...frame, ...NEW_FRAME, pull: NO_PULL });
     app.cloneSource = null;
@@ -486,6 +487,50 @@ function cropToSelection() {
     app.notify('The nested copy did not fit in what is left, so it was moved or made smaller.');
   }
   app.edited();
+}
+
+/** The selection's outline in picture coordinates, or null if it is too small. */
+function selectionOutline() {
+  const all = doc.selection.getContext('2d').getImageData(0, 0, doc.w, doc.h);
+  const edges = opaqueBox(all.data, doc.w, doc.h);
+  if (!edges) return null;
+  const { x0, y0 } = edges;
+  const [w, h] = [edges.x1 - x0, edges.y1 - y0];
+  // Finer than this makes no difference, and takes long on a big picture.
+  const k = Math.min(1, 1500 / Math.max(w, h));
+  const small = makeCanvas(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+  const g = small.getContext('2d');
+  g.drawImage(doc.selection, x0, y0, w, h, 0, 0, small.width, small.height);
+  const { data } = g.getImageData(0, 0, small.width, small.height);
+  const path = trace(Uint8Array.from({ length: data.length / 4 }, (_, i) => data[i * 4 + 3]), small.width, small.height);
+  if (!path || path.length < 24) return null;
+  return simplify(path).map(([x, y]) => [
+    ((x0 + (x * w) / small.width) / doc.w - 0.5) * recursion.aspect, (y0 + (y * h) / small.height) / doc.h - 0.5,
+  ]);
+}
+
+/** Put the copy exactly where the selection is, cut to its shape. */
+function fitToSelection() {
+  if (!doc.selection) {
+    app.notify('Select where the copy should go first, with the Lasso for example.');
+    return;
+  }
+  const hole = selectionOutline();
+  const now = hole && fitInto(hole, recursion.aspect, MIN_SCALE, 0.9);
+  if (!now) {
+    app.notify(hole ? 'That is too big. The copy has to be smaller than the picture.' : 'That is too small to hold a copy.');
+    return;
+  }
+  const before = recursion.params();
+  if (!recursion.set({ ...now, pull: NO_PULL })) {
+    app.notify('That is too thin to hold a copy.');
+    return;
+  }
+  const moved = Math.hypot(recursion.fx - now.fx, recursion.fy - now.fy) * doc.h > 1;
+  setTool('frame');
+  app.frameEdited(before);
+  refreshControls();
+  if (moved) app.notify('The copy had to move a little, so that the larger pictures around it leave no gaps.');
 }
 
 // The clipboard keeps the pixels here, and only a note in the system's, so that
@@ -619,6 +664,16 @@ const TOOLS = {
   transform: ['Transform', 'Drag to move, corners to scale, the knob to turn. Shift stretches freely.'],
   slice: ['Slice', 'Drag a straight cut. It erases the active sheet on every layer it crosses.'],
 };
+const SHAPE_HELP = {
+  rectangle: 'The whole picture, corners and all.',
+  round: 'For a lens, a mirror or a plate. It is a true circle when the picture is square, which Crop the picture can make it.',
+  polygon: 'From a triangle up, or a star. Move its corners by hand for any other shape.',
+};
+const CORNERS_HELP = {
+  size: 'Drag inside the copy to move it.',
+  free: 'Moves one corner at a time, to fit a wall, a screen or a page seen at an angle.',
+  points: 'Changes the shape itself. Drag a small dot to add a corner, and Alt-click a corner to remove it.',
+};
 const AIM_HELP = {
   start: 'Stays on the layer where you start, even over the nested copy.',
   across: 'Works on whichever layer is under each part of the stroke.',
@@ -648,7 +703,7 @@ function setTool(tool) {
   if (tool === 'transform') startTransform();
   if (tool === 'frame') {
     setTab('nesting');
-    app.notify(`Drag inside to move the copy, a corner to resize it. To move one corner on its own, hold Ctrl or choose Moves it freely.${state.twist ? ' The spiral is paused while you do.' : ''}`, 7);
+    app.notify(`Drag inside to move the copy, a corner to resize it. To move one corner on its own, hold Ctrl or choose Slants.${state.twist ? ' The spiral is paused while you do.' : ''}`, 7);
   } else if (tool !== 'pan') {
     setTab('paint');
   }
@@ -788,8 +843,25 @@ const frameControls = [
   bind('fx', () => (recursion.fx / recursion.aspect) * 100, (v) => recursion.set({ fx: (v / 100) * recursion.aspect }), (v) => `${signed(v)}%`),
   bind('fy', () => recursion.fy * 100, (v) => recursion.set({ fy: v / 100 }), (v) => `${signed(v)}%`),
 ];
+
+/** The regular polygon to start from. One with corners moved by hand starts over. */
+const regularShape = () => {
+  const { shape } = recursion;
+  if (shape.points) return { sides: Math.min(MAX_SIDES, shape.points.length), star: 0, turn: 0 };
+  return shape.sides ? shape : { sides: 6, star: 0, turn: 0 };
+};
+const reshape = (part) => {
+  recursion.set({ shape: { ...regularShape(), ...part } });
+  syncFrame();
+};
+const shapeControls = [
+  bind('sides', () => regularShape().sides, (sides) => reshape({ sides }), (v) => v.toFixed(0)),
+  bind('star', () => regularShape().star, (star) => reshape({ star }), percent),
+  bind('shape-turn', () => regularShape().turn, (turn) => reshape({ turn }), (v) => `${v.toFixed(0)}°`),
+];
 const syncFrame = () => {
   frameControls.forEach((show) => show());
+  shapeControls.forEach((show) => show());
   $('straighten').disabled = !recursion.pulled;
 };
 app.syncFrame = syncFrame;
@@ -801,9 +873,15 @@ function straighten() {
   app.frameEdited(before);
 }
 
-function setRound(round) {
+const SHAPES = ['rectangle', 'round', 'polygon'];
+const shapeName = () => (recursion.polygon ? 'polygon' : recursion.shape);
+let lastPolygon = null;
+
+function setShape(name) {
+  if (name === shapeName()) return;
   const before = recursion.params();
-  recursion.set({ round });
+  if (recursion.polygon) lastPolygon = recursion.shape;
+  recursion.set({ shape: name === 'polygon' ? lastPolygon ?? regularShape() : name });
   app.frameEdited(before);
   refreshControls();
 }
@@ -824,7 +902,7 @@ function asOneStep(id, read, record) {
     from = null;
   });
 }
-for (const id of ['wide', 'tall', 'angle', 'fx', 'fy']) asOneStep(id, () => recursion.params(), app.frameEdited);
+for (const id of ['wide', 'tall', 'angle', 'fx', 'fy', 'sides', 'star', 'shape-turn']) asOneStep(id, () => recursion.params(), app.frameEdited);
 
 $('sheet-blend').append(...BLENDS.map(([value, name]) => new Option(name, value)));
 bind('sheet-opacity', () => doc.active.opacity, (v) => {
@@ -853,8 +931,12 @@ function refreshControls() {
   const aim = state.aims[aimKey()];
   press('aim', aim);
   press('combine', state.combine);
+  if (state.corners === 'points' && !recursion.polygon) state.corners = 'size';
   press('corners', state.corners);
-  press('shape', recursion.round ? 'round' : 'rectangle');
+  press('shape', shapeName());
+  document.querySelectorAll('.polygon-only').forEach((el) => { el.hidden = !recursion.polygon; });
+  $('shape-help').textContent = SHAPE_HELP[shapeName()];
+  $('corners-help').textContent = CORNERS_HELP[state.corners];
   press('twist', String(state.twist));
   $('spiral').setAttribute('aria-pressed', state.twist !== 0);
   $('straighten').disabled = !recursion.pulled;
@@ -1017,7 +1099,8 @@ onData('aim', (aim) => {
   refreshControls();
 });
 onData('corners', setCorners);
-onData('shape', (shape) => setRound(shape === 'round'));
+onData('shape', setShape);
+on('fit-selection', fitToSelection);
 onData('twist', (n) => setTwist(Number(n)));
 on('spiral', toggleTwist);
 on('straighten', straighten);
@@ -1141,8 +1224,11 @@ const ACTIONS = {
   },
   tab: () => setTab(state.tab === 'paint' ? 'nesting' : 'paint'),
   twist: (by) => setTwist(state.twist + by),
-  shape: () => setRound(!recursion.round),
-  corners: () => setCorners(state.corners === 'free' ? 'size' : 'free'),
+  shape: () => setShape(SHAPES[(SHAPES.indexOf(shapeName()) + 1) % SHAPES.length]),
+  corners() {
+    const ways = recursion.polygon ? ['size', 'free', 'points'] : ['size', 'free'];
+    setCorners(ways[(ways.indexOf(state.corners) + 1) % ways.length]);
+  },
   arrow(_, key, e) {
     const [dx, dy] = { Left: [-1, 0], Right: [1, 0], Up: [0, -1], Down: [0, 1] }[key.slice(5)];
     const far = e.shiftKey ? 10 : 1;
@@ -1271,8 +1357,8 @@ function openDocument(width, height, sheets, frameParams, isNew = true) {
   app.pause();
   app.cloneSource = null;
   tools.lastEnd = null;
-  recursion.set({ aspect: width / height, pull: NO_PULL });
-  recursion.set({ pull: NO_PULL, round: false, ...frameParams, twist: state.twist });
+  recursion.set({ aspect: width / height, pull: NO_PULL, shape: 'rectangle' });
+  recursion.set({ pull: NO_PULL, ...frameParams, twist: state.twist });
   recursion.level();
   doc.load(width, height, sheets);
   changed = !isNew;
@@ -1286,7 +1372,7 @@ function openDocument(width, height, sheets, frameParams, isNew = true) {
 function openDemo() {
   state.twist = 0;
   state.outline = false;
-  recursion.set({ aspect: 4 / 3, pull: NO_PULL, round: false, ...DEMO_FRAME });
+  recursion.set({ aspect: 4 / 3, pull: NO_PULL, shape: 'rectangle', ...DEMO_FRAME });
   const { scene, front } = paintDemo(recursion);
   const { width: w, height: h } = scene;
   openDocument(w, h, [
@@ -1340,7 +1426,7 @@ const FRAME = ['fx', 'fy', 'sx', 'sy', 'angle'];
 const SAVED = ['twist', 'speed', 'feather', 'outline', 'background', 'color', 'other'];
 
 const packProject = () => files.pack(doc, {
-  frame: { ...Object.fromEntries(FRAME.map((k) => [k, recursion[k]])), pull: recursion.pull, round: recursion.round },
+  frame: { ...Object.fromEntries(FRAME.map((k) => [k, recursion[k]])), pull: recursion.pull, shape: recursion.shape },
   settings: Object.fromEntries(SAVED.map((k) => [k, state[k]])),
 });
 
@@ -1365,8 +1451,10 @@ async function openPacked(project, wanted = () => true) {
     state[key] = value;
   }
   const pull = Array.isArray(f.pull) && f.pull.length === 8 && f.pull.every(Number.isFinite) ? f.pull : NO_PULL;
+  // The first round copies were saved without a name for their shape.
+  const shape = readShape(f.shape ?? (f.round === true ? 'round' : null));
   setColor(state.color); // before the document opens, so it is not taken for an edit
-  openDocument(width, height, sheets, { ...Object.fromEntries(FRAME.map((k) => [k, f[k]])), pull, round: f.round === true }, false);
+  openDocument(width, height, sheets, { ...Object.fromEntries(FRAME.map((k) => [k, f[k]])), pull, shape }, false);
   return true;
 }
 

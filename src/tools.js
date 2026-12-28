@@ -3,6 +3,8 @@
 import { StrokePath } from './stroke.js';
 import { KNOB } from './transform.js';
 import { MAX_SCALE } from './recursion.js';
+import { apply3, invert3 } from './flow.js';
+import { MAX_CORNERS, box, loosened } from './outline.js';
 
 export const STROKES = ['brush', 'eraser', 'clone', 'smudge', 'slice'];
 export const OUTLINES = ['lasso', 'box', 'ellipse'];
@@ -239,15 +241,27 @@ export class Tools {
 
   // ---- the nested copy's frame -------------------------------------------
 
+  /** The box that the frame's handles sit on, in picture coordinates. */
+  hold() {
+    const { recursion: r, state } = this.app;
+    // Slanting moves the corners of the whole picture. Otherwise it is handier
+    // to have hold of the shape itself, which can be much smaller.
+    if (r.polygon && state.corners !== 'free') return box(r.polygon);
+    return { x0: -r.aspect / 2, y0: -0.5, x1: r.aspect / 2, y1: 0.5 };
+  }
+
   corners() {
-    return this.app.recursion.frameCorners().map((p) => this.app.view.fromScene(...p));
+    const { recursion, view } = this.app;
+    const { x0, y0, x1, y1 } = this.hold();
+    const place = recursion.nesting(1);
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map((p) => view.fromScene(...apply3(place, ...p)));
   }
 
   /** The copy's edge on the big picture, following any spiral. */
   drawOutline(g) {
     const { recursion, view } = this.app;
     const edge = recursion.frameOutline();
-    const steps = 96 / edge.length;
+    const steps = Math.ceil(96 / edge.length);
     const path = new Path2D();
     let last = null;
     for (let i = 0; i < edge.length; i++) {
@@ -303,12 +317,40 @@ export class Tools {
     return { corners, sides, top, knob, reach: Math.max(5, Math.min(KNOB + 4, room / 3)) };
   }
 
+  /**
+   * Handles for the corners of a polygon, and one halfway along each side that
+   * is long enough, to pull a new corner out of. Null unless they are in use.
+   */
+  pointGrips() {
+    const { recursion: r, state, view } = this.app;
+    if (state.corners !== 'points' || !r.polygon) return null;
+    const points = r.frameOutline().map((p) => view.fromScene(...p));
+    const between = points.map((p, i) => {
+      const next = points[(i + 1) % points.length];
+      const long = Math.hypot(next[0] - p[0], next[1] - p[1]) > KNOB * 4;
+      return long && points.length < MAX_CORNERS ? [(p[0] + next[0]) / 2, (p[1] + next[1]) / 2] : null;
+    });
+    return { points, between };
+  }
+
   /** Are corners being pulled one at a time, rather than resizing? */
   pulling(e) {
     return Boolean(e?.ctrlKey || e?.metaKey) !== (this.app.state.corners === 'free');
   }
 
   frameHit(q) {
+    const grips = this.pointGrips();
+    if (grips) {
+      const nearest = (list) => list.reduce((best, p, i) => {
+        const d = p ? Math.hypot(p[0] - q[0], p[1] - q[1]) : Infinity;
+        return d < best[1] ? [i, d] : best;
+      }, [-1, KNOB + 4])[0];
+      const index = nearest(grips.points);
+      if (index >= 0) return { how: 'point', index };
+      const after = nearest(grips.between);
+      if (after >= 0) return { how: 'point', index: after, add: true };
+      return this.app.recursion.inFrame(...this.app.view.toScene(...q)) ? { how: 'move' } : null;
+    }
     const { corners, sides, knob, reach } = this.frameGrips();
     const near = (p) => Math.hypot(p[0] - q[0], p[1] - q[1]) < reach;
     if (near(knob)) return { how: 'turn' };
@@ -323,10 +365,36 @@ export class Tools {
     const hit = this.frameHit(q);
     if (!hit) return null;
     this.app.pause();
+    if (hit.how === 'point') return this.grabPoint(hit, q, e);
     const pull = hit.how === 'size' && this.pulling(e);
     return {
-      kind: 'frame', ...hit, how: pull ? 'pull' : hit.how, before: this.app.recursion.params(), grab: this.app.view.toScene(...q),
+      kind: 'frame', ...hit, how: pull ? 'pull' : hit.how, before: this.app.recursion.params(), grab: this.app.view.toScene(...q), hold: this.hold(),
     };
+  }
+
+  /** Take hold of a corner of the shape, or of a new one; Alt removes it. */
+  grabPoint({ index, add }, q, e) {
+    const { recursion: r, view } = this.app;
+    const before = r.params();
+    const { points } = loosened(r.shape, r.aspect);
+    const toPicture = invert3(r.nesting(1));
+    const g = { kind: 'frame', how: 'point', index, before, points, toPicture, grab: apply3(toPicture, ...view.toScene(...q)) };
+    if (add) {
+      const [a, b] = [points[index], points[(index + 1) % points.length]];
+      points.splice(index + 1, 0, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+      g.index += 1;
+    } else if (e.altKey) {
+      g.how = 'done';
+      if (points.length <= 3) this.app.notify('A shape needs at least three corners.', 3);
+      else this.reshape(g, points.filter((_, i) => i !== index));
+    }
+    return g;
+  }
+
+  /** From where it was when the drag began, so nothing it did adds up. */
+  reshape(g, points) {
+    if (this.app.recursion.set({ ...g.before, shape: { points } })) return;
+    this.app.notify('That would leave too little of the shape.', 3);
   }
 
   /** Move one corner, or both ends of a side, and leave the others alone. */
@@ -354,9 +422,18 @@ export class Tools {
     const { app } = this;
     const r = app.recursion;
     const { before: from, grab } = g;
+    if (g.how === 'done') return;
+    if (g.how === 'point') {
+      const [x, y] = apply3(g.toPicture, ...app.view.toScene(...q));
+      const within = (v) => Math.max(-1, Math.min(1, v));
+      const [px, py] = g.points[g.index];
+      this.reshape(g, g.points.with(g.index, [within(px + ((x - grab[0]) * 2) / r.aspect), within(py + (y - grab[1]) * 2)]));
+      app.syncFrame();
+      return;
+    }
     let [zx, zy] = app.view.toScene(...q);
     // An upright copy catches on the picture's edges, so the two can meet.
-    const reach = Math.abs(from.angle) < 0.002 && !r.pulled && !r.round ? 8 / app.view.height : 0;
+    const reach = Math.abs(from.angle) < 0.002 && !r.pulled && r.shape === 'rectangle' ? 8 / app.view.height : 0;
     const snap = (v, edge) => (Math.abs(Math.abs(v) - edge) < reach ? Math.sign(v) * edge : v);
 
     if (g.how === 'move') {
@@ -383,13 +460,22 @@ export class Tools {
       const [ax, ay] = g.sign;
       const c = Math.cos(from.angle);
       const s = Math.sin(from.angle);
-      const was = [r.aspect * from.sx, from.sy];
+      const { x0: left, y0: top, x1: right, y1: bottom } = g.hold;
+      const [wide, tall] = [right - left, bottom - top];
+      const was = [wide * from.sx, tall * from.sy];
+      // From the middle of the picture to the middle of what is held.
+      const off = (sx, sy) => {
+        const [mx, my] = [((left + right) / 2) * sx, ((top + bottom) / 2) * sy];
+        return [mx * c - my * s, mx * s + my * c];
+      };
+      const [ox, oy] = off(from.sx, from.sy);
+      const [midX, midY] = [from.fx + ox, from.fy + oy];
       // Follow the corner of the plain rectangle, wherever it has been pulled.
-      zx += from.fx + (ax * was[0] * c - ay * was[1] * s) / 2 - grab[0];
-      zy += from.fy + (ax * was[0] * s + ay * was[1] * c) / 2 - grab[1];
+      zx += midX + (ax * was[0] * c - ay * was[1] * s) / 2 - grab[0];
+      zy += midY + (ax * was[0] * s + ay * was[1] * c) / 2 - grab[1];
       const hold = e.altKey ? 0 : 1;
-      const x0 = from.fx - (hold * (ax * was[0] * c - ay * was[1] * s)) / 2;
-      const y0 = from.fy - (hold * (ax * was[0] * s + ay * was[1] * c)) / 2;
+      const x0 = midX - (hold * (ax * was[0] * c - ay * was[1] * s)) / 2;
+      const y0 = midY - (hold * (ax * was[0] * s + ay * was[1] * c)) / 2;
       const free = ax === 0 || ay === 0 || e.shiftKey || !app.state.keepShape;
       const dx = (free ? snap(zx, r.aspect / 2) : zx) - x0;
       const dy = (free ? snap(zy, 0.5) : zy) - y0;
@@ -401,10 +487,11 @@ export class Tools {
         w = was[0] * Math.min(k, most);
         h = was[1] * Math.min(k, most);
       }
-      r.set({ sx: w / r.aspect, sy: h });
-      const mx = (hold * ax * r.sx * r.aspect) / 2;
-      const my = (hold * ay * r.sy) / 2;
-      r.set({ fx: x0 + mx * c - my * s, fy: y0 + mx * s + my * c });
+      r.set({ sx: w / wide, sy: h / tall });
+      const mx = (hold * ax * r.sx * wide) / 2;
+      const my = (hold * ay * r.sy * tall) / 2;
+      const [nx, ny] = off(r.sx, r.sy);
+      r.set({ fx: x0 + mx * c - my * s - nx, fy: y0 + mx * s + my * c - ny });
     }
     app.syncFrame();
   }
@@ -422,7 +509,8 @@ export class Tools {
     if (state.limit || state.tool === 'frame') cross(g, view.fromScene(recursion.cx, recursion.cy), INK);
     if (state.tool === 'frame') {
       const { corners, sides, top, knob } = this.frameGrips();
-      if (recursion.round) {
+      const grips = this.pointGrips();
+      if (recursion.shape !== 'rectangle') {
         const edge = new Path2D();
         recursion.frameOutline().forEach((p, i) => {
           const at = view.fromScene(...p);
@@ -432,11 +520,19 @@ export class Tools {
         edge.closePath();
         outlined(g, edge, INK);
       }
-      const stem = new Path2D();
-      stem.moveTo(...top);
-      stem.lineTo(...knob);
-      outlined(g, stem, INK);
-      handles(g, corners, [...sides, knob], state.corners === 'free');
+      if (grips) {
+        dots(g, grips.between.filter(Boolean), '#efe8d9', 3.5);
+        // A shape with many corners gets small ones, to leave its edge in sight.
+        const { points } = grips;
+        const length = points.reduce((sum, p, i) => sum + Math.hypot(p[0] - points.at(i - 1)[0], p[1] - points.at(i - 1)[1]), 0);
+        dots(g, points, INK, length / points.length > KNOB * 2.5 ? undefined : 3.5);
+      } else {
+        const stem = new Path2D();
+        stem.moveTo(...top);
+        stem.lineTo(...knob);
+        outlined(g, stem, INK);
+        handles(g, corners, [...sides, knob], state.corners === 'free');
+      }
     } else if (state.outline && app.doc.copy.visible) this.drawOutline(g);
     if (app.transform.active) {
       const corners = app.transform.corners(view);
@@ -527,13 +623,18 @@ function handles(g, corners, extra = [], free = false) {
   corners.forEach((p, i) => (i ? box.lineTo(...p) : box.moveTo(...p)));
   box.closePath();
   outlined(g, box, INK);
-  for (const [x, y] of [...corners, ...extra]) {
-    // Corners that move on their own are drawn solid.
-    g.fillStyle = free && corners.some((p) => p[0] === x && p[1] === y) ? INK : '#efe8d9';
-    g.strokeStyle = '#131c23';
-    g.lineWidth = 1.5;
+  // Corners that move on their own are drawn solid.
+  dots(g, corners, free ? INK : '#efe8d9');
+  dots(g, extra, '#efe8d9');
+}
+
+function dots(g, points, color, size = KNOB / 2 + 1) {
+  g.fillStyle = color;
+  g.strokeStyle = '#131c23';
+  g.lineWidth = 1.5;
+  for (const [x, y] of points) {
     g.beginPath();
-    g.arc(x, y, KNOB / 2 + 1, 0, 7);
+    g.arc(x, y, size, 0, 7);
     g.fill();
     g.stroke();
   }

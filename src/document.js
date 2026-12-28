@@ -235,7 +235,7 @@ export class Doc {
   get crowding() {
     if (this.single) return 0;
     const { r } = this;
-    const key = `${this.w},${this.h},${r.cx},${r.cy},${r.a},${r.tilt},${r.round}`;
+    const key = `${this.w},${this.h},${r.cx},${r.cy},${r.a},${r.tilt},${r.shapeKey}`;
     const moved = this.copyKey !== key;
     if (moved) {
       this.copyKey = key;

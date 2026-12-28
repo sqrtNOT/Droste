@@ -45,9 +45,13 @@ export function addresses(view, loc, { aim, layer, reach = 1, radius, texel }) {
     if (p.scale * radius < texel * 0.3) break;
     if (Math.max(p.ex, p.ey) * radius > MAX_SHARE) continue;
     if (reach < REACH_ALL) {
-      // Once the copy hides a whole mark, it does so on all larger layers too.
+      // Once the copy hides a whole mark, it does so on all larger layers too,
+      // unless its edge has bays that the mark may come out in again.
       const inner = view.onLayer(loc, k + reach);
-      if (r.contains(inner.x, inner.y, -inner.ex * radius, -inner.ey * radius)) break;
+      if (r.contains(inner.x, inner.y, -inner.ex * radius, -inner.ey * radius)) {
+        if (r.convex) break;
+        continue;
+      }
     }
     if (r.contains(p.x, p.y, p.ex * radius, p.ey * radius)) out.push({ k, ...p });
   }

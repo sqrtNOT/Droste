@@ -99,8 +99,9 @@ export const SHORTCUTS = [
   { group: 'Nesting', label: 'Spiral on or off', keys: ['T'], press: '#spiral' },
   { group: 'Nesting', label: 'Unwind the spiral a turn', keys: [','], run: 'twist', with: -1 },
   { group: 'Nesting', label: 'Wind the spiral a turn', keys: ['.'], run: 'twist', with: 1 },
-  { group: 'Nesting', label: 'Round or rectangular copy', keys: ['D'], run: 'shape' },
-  { group: 'Nesting', label: 'Corners resize or move freely', keys: ['U'], run: 'corners' },
+  { group: 'Nesting', label: 'Next shape for the copy', keys: ['D'], run: 'shape' },
+  { group: 'Nesting', label: 'Fit the copy to the selection', keys: ['Shift+D'], press: '#fit-selection', settles: true },
+  { group: 'Nesting', label: 'What corners do', keys: ['U'], run: 'corners' },
   { group: 'Nesting', label: 'Straighten the frame', keys: ['Shift+U'], press: '#straighten' },
 
   { group: 'Move and transform', label: 'Move the view, copy or sheet', keys: ['ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight'], run: 'arrow', repeats: true, all: true },
@@ -126,6 +127,7 @@ export const SHORTCUTS = [
   { group: 'With the pointer', label: 'Add to the selection', how: ['Shift', 'drag'] },
   { group: 'With the pointer', label: 'Take from the selection', how: ['Alt', 'drag'] },
   { group: 'With the pointer', label: 'Move one frame corner on its own', how: ['Mod', 'drag'] },
+  { group: 'With the pointer', label: 'Remove a corner of a polygon', how: ['Alt', 'click'] },
   { group: 'With the pointer', label: 'Resize around the middle', how: ['Alt', 'drag'] },
 ];
 

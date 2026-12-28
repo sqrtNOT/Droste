@@ -31,14 +31,15 @@
  *
  * which sends one full turn (2 pi i) to one full turn plus m layers.
  *
- * A round copy is placed in just the same way, by the same frame. Only what the
- * picture is clipped to differs: the ellipse that touches its four sides, which
- * is a circle if the picture is square.
+ * A copy of another shape is placed in just the same way, by the same frame.
+ * Only what the picture is cut to differs: the ellipse that touches its four
+ * sides, or any polygon inside it. See outline.js.
  */
 
 import {
   Flow, apply, apply3, det, invert, invert3, mul, mul3, norm, rotation, shift3, slope3, times, toQuad, turnOf, widen,
 } from './flow.js';
+import { corners, depthIn, heart, inset, isConvex, scatter } from './outline.js';
 
 const TAU = Math.PI * 2;
 
@@ -48,6 +49,8 @@ export const MAX_SCALE = 0.97;
 export const MAX_MEAN = 0.92;
 /** The horizon of a frame in perspective stays this clear of the picture. */
 const MIN_DIP = 0.001;
+/** A polygon has to have room somewhere for a dot this big, in picture heights. */
+const MIN_DEPTH = 0.01;
 /** How far a picture without its copy zooms either way, as a power of e. */
 const MAX_ALONE = 9;
 /** Hard limit on layers considered per pixel; matches the shader's loop. */
@@ -82,12 +85,12 @@ export class Recursion {
     this.angle = 0;
     this.pull = NO_PULL; // how far each corner is dragged, x and y, in frame units
     this.twist = 0;
-    this.round = false;
+    this.shape = 'rectangle'; // or 'round', or a polygon; see outline.js
     this.set(params);
   }
 
   /**
-   * Change any of aspect, fx, fy, sx, sy, angle, pull, twist, round and refresh
+   * Change any of aspect, fx, fy, sx, sy, angle, pull, twist, shape and refresh
    * the rest. `scale` sets the width and height of the copy together. Returns
    * false, changing nothing, if the frame would fold over or spill out.
    */
@@ -108,6 +111,7 @@ export class Recursion {
     this.fx = clamp(this.fx, -this.aspect / 2, this.aspect / 2);
     this.fy = clamp(this.fy, -0.5, 0.5);
     this.pulled = this.pull.some((v) => Math.abs(v) > 1e-9);
+    this.shapeUp();
 
     if (!this.settle()) {
       Object.assign(this, was);
@@ -130,19 +134,37 @@ export class Recursion {
     return true;
   }
 
+  get round() {
+    return this.shape === 'round';
+  }
+
+  /** Work out the polygon the picture is cut to, if it is one. */
+  shapeUp() {
+    const key = `${JSON.stringify(this.shape)},${this.aspect}`;
+    if (this.shapeKey === key) return;
+    this.shapeKey = key;
+    this.polygon = corners(this.shape, this.aspect);
+    // Whatever has to move into the picture moves toward its heart.
+    this.heart = this.polygon ? heart(this.polygon) : [0, 0, 0.5];
+    this.convex = !this.polygon || isConvex(this.polygon);
+    this.spots = null;
+  }
+
   /**
    * Work out the nesting, moving the copy if need be so that the larger and
    * larger pictures around it cover the whole plane. That takes a limit point
    * inside the picture. It may sit right on an edge only if the copy is
-   * upright: then the picture is mirrored there, and carries on. A round
-   * picture has no straight edge to mirror in.
+   * upright: then the picture is mirrored there, and carries on. Only a
+   * rectangle can do that.
    */
   settle() {
     const w = this.aspect / 2;
+    const [hx, hy, deep] = this.heart;
+    if (!(deep > MIN_DEPTH)) return false;
     for (let i = 0; i < 40; i++) {
       if (!this.nest()) return false;
       const { a, cx, cy } = this;
-      this.upright = !this.round && !this.pulled && Math.abs(this.angle) < 1e-9;
+      this.upright = this.shape === 'rectangle' && !this.pulled && Math.abs(this.angle) < 1e-9;
       const room = this.upright ? 0 : 0.002;
       let x = clamp(cx, room - w, w - room);
       let y = clamp(cy, room - 0.5, 0.5 - room);
@@ -150,21 +172,34 @@ export class Recursion {
         const k = Math.min(1, (1 - room * 2) / Math.hypot(cx / w, cy * 2));
         x = cx * k;
         y = cy * k;
-      }
+      } else if (this.polygon) [x, y] = this.drawnIn(cx, cy, Math.min(room, deep / 4));
       if (Math.abs(x - cx) + Math.abs(y - cy) < 1e-9) {
         const at = (v, edge) => (this.upright && Math.abs(Math.abs(v) - edge) < 1e-6 ? Math.sign(v) : 0);
         this.mirror = [at(cx, w), at(cy, 0.5)];
         this.slack = this.findSlack();
         if (this.slack <= MAX_SLACK) return true;
         // So close to an edge that too many layers miss a spot beside it.
-        x = cx * 0.94;
-        y = cy * 0.94;
+        x = hx + (cx - hx) * 0.94;
+        y = hy + (cy - hy) * 0.94;
       }
       this.fx += (1 - a[0]) * (x - cx) - a[1] * (y - cy);
       this.fy += (1 - a[3]) * (y - cy) - a[2] * (x - cx);
     }
     this.slack = MAX_SLACK;
     return true;
+  }
+
+  /** The nearest place inside the polygon on the way from a point to its heart. */
+  drawnIn(x, y, room) {
+    const { polygon, heart: [hx, hy] } = this;
+    if (depthIn(polygon, x, y) >= room) return [x, y];
+    const at = (t) => [x + (hx - x) * t, y + (hy - y) * t];
+    const good = (t) => depthIn(polygon, ...at(t)) >= room * 1.5;
+    let t = 1 / 64;
+    while (t < 1 && !good(t)) t += 1 / 64;
+    t = Math.min(t, 1);
+    for (let step = 1 / 128; step > 1e-5; step /= 2) if (good(t - step)) t -= step;
+    return at(t);
   }
 
   /** Find the limit point, the matrix A there, and the tilt l. */
@@ -200,7 +235,8 @@ export class Recursion {
     this.uneven = Math.abs(a[0] - a[3]) + Math.abs(a[1] + a[2]) > 1e-9;
     this.tilted = Math.hypot(...this.tilt) > 1e-9;
     this.flow = new Flow(a, angle);
-    this.flow.enclose((this.round ? AROUND : SIGNS).map(([x, y]) => this.wrap(x * w, y / 2)));
+    const around = this.polygon ?? (this.round ? AROUND : SIGNS).map(([x, y]) => [x * w, y / 2]);
+    this.flow.enclose(around.map((p) => this.wrap(...p)));
     return true;
   }
 
@@ -230,9 +266,12 @@ export class Recursion {
   /** How many layers can miss a point before one is guaranteed to show it. */
   findSlack() {
     let most = 0;
-    for (let i = 0; i < 90; i++) {
+    // A shape with bays can lose a point again that it had a moment before, so
+    // those are looked at in between layers too.
+    const starts = (this.convex ? [0] : [0, 0.25, 0.5, 0.75]).map((s) => mul(this.flow.exp(s), this.flow.circle));
+    for (let i = 0; i < 90 * starts.length; i++) {
       const t = (i / 90) * TAU;
-      let p = this.reflect(...apply(this.flow.circle, Math.cos(t), Math.sin(t)));
+      let p = this.reflect(...apply(starts[Math.floor(i / 90)], Math.cos(t), Math.sin(t)));
       for (let j = 0; j <= MAX_SLACK; j++) {
         const u = this.unwrap(...p);
         if (!u || !this.contains(...u)) most = Math.max(most, j + 1);
@@ -250,8 +289,8 @@ export class Recursion {
 
   /** The user-editable values, for saving and undo. */
   params() {
-    const { fx, fy, sx, sy, angle, pull, twist, round } = this;
-    return { fx, fy, sx, sy, angle, pull, twist, round };
+    const { fx, fy, sx, sy, angle, pull, twist, shape } = this;
+    return { fx, fy, sx, sy, angle, pull, twist, shape };
   }
 
   /**
@@ -260,7 +299,7 @@ export class Recursion {
    * big for that part shrinks in proportion.
    */
   cropped({ x, y, w, h }) {
-    const { aspect, fx, fy, sx, sy, angle, pull, twist, round } = this;
+    const { aspect, fx, fy, sx, sy, angle, pull, twist, shape } = this;
     const fit = Math.min(1, 0.85 / Math.max(sx / w, sy / h));
     return {
       aspect: (aspect * w) / h,
@@ -271,7 +310,7 @@ export class Recursion {
       angle,
       pull: pull.map((v, i) => (i % 2 ? v : (v * w) / h)),
       twist,
-      round,
+      shape,
     };
   }
 
@@ -308,6 +347,7 @@ export class Recursion {
 
   /** Is a point in the picture? A margin grows it, or shrinks it if negative. */
   contains(x, y, mx = 0, my = mx) {
+    if (this.polygon) return depthIn(this.polygon, x, y) >= -(mx < 0 ? Math.min : Math.max)(mx, my) - 1e-9;
     if (this.round) {
       const [w, h] = [this.aspect / 2, 0.5];
       const grow = (mx < 0 ? Math.min : Math.max)(mx / w, my / h);
@@ -331,10 +371,14 @@ export class Recursion {
     });
   }
 
-  /** The same for the edge the copy is cut to, which may be round. */
+  /** The same for the edge the copy is cut to, whatever its shape. */
   frameOutline(depth = 1, tuck = 0) {
-    if (!this.round) return this.frameCorners(depth, tuck);
+    if (this.shape === 'rectangle') return this.frameCorners(depth, tuck);
     const m = this.nesting(depth);
+    if (this.polygon) {
+      const edge = this.polygon.map((p) => apply3(m, ...p));
+      return tuck ? inset(edge, tuck) : edge;
+    }
     return ROUND.map(([x, y]) => {
       const at = [(x * this.aspect) / 2, y / 2];
       const k = tuck ? Math.max(0, 1 - tuck / Math.hypot(...apply(slope3(m, ...at), ...at))) : 1;
@@ -348,9 +392,13 @@ export class Recursion {
     return mul3(mul3(shift3(cx, cy), this.unwrapping()), mul3(widen(this.flow.power(depth)), this.wrapping()));
   }
 
-  /** An n by n grid of points on the picture, as they lie on a copy. */
+  /** n by n points spread over the picture, as they lie on a copy. */
   gridOnCopy(depth, n) {
     const m = this.nesting(depth);
+    if (this.polygon) {
+      if (this.spots?.length !== n * n) this.spots = scatter(this.polygon, n * n);
+      return this.spots.map((p) => apply3(m, ...p));
+    }
     return Array.from({ length: n * n }, (_, i) => {
       const x = ((i % n) + 0.5) / n - 0.5;
       const y = (Math.floor(i / n) + 0.5) / n - 0.5;
@@ -687,13 +735,20 @@ export class View {
     return (radius * norm(mul(uncircle, loc.m))) / Math.hypot(...apply(uncircle, ...loc.rel));
   }
 
-  /** Innermost layer that contains the point, or null. */
+  /**
+   * Innermost layer that shows at the point, or null. A copy that hangs over
+   * the edge of the picture is cut off there, so all layers around it have to
+   * contain the point as well.
+   */
   innermost(loc) {
     const last = this.deepest(loc);
-    for (let k = last; k > last - MAX_LAYERS; k--) {
+    const first = last - Math.min(MAX_LAYERS, this.r.slack + 3);
+    let found = null;
+    for (let k = last; k > first || (found === null && k > last - MAX_LAYERS); k--) {
       const p = this.onLayer(loc, k);
-      if (this.r.contains(p.x, p.y)) return k;
+      if (!this.r.contains(p.x, p.y)) found = null;
+      else found ??= k;
     }
-    return null;
+    return found;
   }
 }

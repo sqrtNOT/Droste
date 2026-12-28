@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Recursion, View } from '../src/recursion.js';
-import { Flow, apply, mul, rotation } from '../src/flow.js';
+import { MAX_LAYERS, Recursion, View } from '../src/recursion.js';
+import { Flow, apply, apply3, mul, rotation } from '../src/flow.js';
+import { depthIn } from '../src/outline.js';
 import { REACH_ALL, addresses, outlineOnLayers } from '../src/reach.js';
 import { StrokePath } from '../src/stroke.js';
 import { matchArea, opaqueBox } from '../src/pixels.js';
@@ -37,8 +38,12 @@ const SHAPES = {
   'upside down': { sx: 0.5, sy: 0.35, angle: 3.1 },
   slanted: { pull: [0.2, 0, 0.2, 0, -0.1, 0, -0.1, 0] },
   perspective: { sx: 0.55, sy: 0.5, pull: [0, 0.15, 0, 0, 0, 0, 0.1, -0.2] },
-  round: { round: true, aspect: 1, scale: 0.2, fx: -0.2, fy: 0.1 },
-  'round, stretched and pulled': { round: true, sx: 0.5, sy: 0.35, pull: [0, 0.15, 0, 0, 0, 0, 0.1, -0.1] },
+  round: { shape: 'round', aspect: 1, scale: 0.2, fx: -0.2, fy: 0.1 },
+  'round, stretched and pulled': { shape: 'round', sx: 0.5, sy: 0.35, pull: [0, 0.15, 0, 0, 0, 0, 0.1, -0.1] },
+  hexagon: { shape: { sides: 6 }, scale: 0.4 },
+  'star, turned': { shape: { sides: 5, star: 0.4, turn: 20 }, scale: 0.3, fx: 0.02, fy: 0.03 },
+  'triangle, stretched and pulled': { shape: { sides: 3 }, sx: 0.4, sy: 0.3, pull: [0, 0.15, 0, 0, 0, 0, 0.1, -0.1] },
+  'drawn, with a bay': { shape: { points: [[-1, -1], [0, -0.2], [1, -1], [0.8, 1], [-0.9, 0.7]] }, scale: 0.35, fx: 0, fy: 0.1 },
   flush: { sx: 0.6, sy: 0.5, angle: 0, fx: (4 / 3) * 0.2, fy: 0.25 },
 };
 const CASES = Object.entries(SHAPES).flatMap(([shape, params]) => (
@@ -264,7 +269,7 @@ test('inFrame agrees with the corners of the nested copies', () => {
 });
 
 test('a round copy is cut to the ellipse inside its frame', () => {
-  const { r } = setup({ round: true });
+  const { r } = setup({ shape: 'round' });
   assert.ok(r.contains(0.66, 0) && r.contains(0, -0.49));
   assert.ok(!r.contains(0.6, 0.45)); // a corner of the picture
   const [cx, cy] = [r.fx, r.fy];
@@ -280,13 +285,52 @@ test('a round copy is cut to the ellipse inside its frame', () => {
 
 test('a round copy at the rim leaves no gap in the larger pictures around it', () => {
   for (const [fx, fy] of [[0.5, 0], [0.4, 0.4], [-0.5, 0.5], [0, -0.5]]) {
-    const { r, view } = setup({ round: true, aspect: 1, scale: 0.12, angle: 0, fx, fy });
+    const { r, view } = setup({ shape: 'round', aspect: 1, scale: 0.12, angle: 0, fx, fy });
     assert.ok(Math.hypot(r.cx * 2, r.cy * 2) < 1);
     for (let i = 0; i < 400; i++) {
       const loc = view.locate(((i % 20) - 9.7) * 50, (Math.floor(i / 20) - 9.7) * 37);
       assert.notEqual(view.innermost(loc), null);
     }
   }
+});
+
+test('a polygon is cut to its own edge, and shrinks evenly when tucked in', () => {
+  for (const shape of [{ sides: 6 }, { sides: 5, star: 0.5, turn: 30 }, SHAPES['drawn, with a bay'].shape]) {
+    const { r } = setup({ shape, scale: 0.3, angle: 0.3 });
+    const [hx, hy] = apply3(r.nesting(1), ...r.heart);
+    assert.ok(r.inFrame(hx, hy));
+    const tucked = r.frameOutline(1, 0.004);
+    const edge = r.frameOutline();
+    for (let i = 0; i < edge.length; i++) {
+      const [a, b] = [tucked[i], tucked[(i + 1) % edge.length]];
+      const middle = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      assert.ok(r.inFrame(...middle));
+      close(depthIn(edge, ...middle), 0.004, 1e-9);
+    }
+    for (const p of r.gridOnCopy(1, 24)) assert.ok(r.inFrame(...p));
+  }
+});
+
+test('whatever the shape and wherever the frame, no gap is left', () => {
+  const shapes = [{ sides: 3 }, { sides: 7, star: 0.7 }, SHAPES['drawn, with a bay'].shape];
+  for (const shape of shapes) {
+    for (const [fx, fy] of [[0, 0], [0.6, 0.45], [-0.6, 0.1], [0, -0.5]]) {
+      const { r, view } = setup({ shape, scale: 0.15, angle: 0.5, fx, fy });
+      assert.ok(r.contains(r.cx, r.cy));
+      assert.ok(r.slack < MAX_LAYERS - 7);
+      for (let i = 0; i < 400; i++) {
+        const loc = view.locate(((i % 20) - 9.7) * 50, (Math.floor(i / 20) - 9.7) * 37);
+        assert.notEqual(view.innermost(loc), null);
+      }
+    }
+  }
+});
+
+test('a shape with no room inside it is refused, and changes nothing', () => {
+  const { r } = setup({ shape: { sides: 4 } });
+  const before = JSON.stringify(r);
+  assert.equal(r.set({ shape: { points: [[-1, 0], [1, 0], [0, 0.01]] } }), false);
+  assert.equal(JSON.stringify(r), before);
 });
 
 test('cropping keeps the copy on the same spot of the picture', () => {

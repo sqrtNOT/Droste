@@ -24,7 +24,8 @@ Then open http://localhost:5173. `npm test` runs the engine tests (Node 20 or ne
 - **Work across layers.** A stroke can stay on the layer where it began, follow whichever layer is under the brush, or treat everything as one big picture. Strokes toward the centre shrink with the layers they cross.
 - **Select and transform.** Lasso, box, ellipse and colour wand, then move, scale, turn or flip.
 - **Any four-cornered frame.** Drag the nested copy to move it, a corner to resize it, a side to stretch it, or the knob to turn it. Pull corners one at a time to slant it or fit it to a wall, a screen or a page seen at an angle.
-- **Round copies.** Cut the copy to a circle or an ellipse for a lens, a mirror, a plate or a porthole. Crop the picture to a square first and the circle is a true one.
+- **A copy of any shape.** Round for a lens, a mirror or a plate; a polygon with 3 to 24 sides; a star; or any outline at all, by dragging its corners. Spirals work with every one.
+- **Fit to a selection.** Lasso a window, a screen or anything else in the picture, and the copy lands exactly there, cut to that shape.
 - **Spiral.** Circling the centre carries you one or more layers in, as in Escher's *Print Gallery*.
 - **Always a Droste picture.** Whatever the frame and wherever you go, some layer covers every pixel. Paint in front of the centre thins out as you pass through it, so the larger pictures never bury the smaller ones.
 - **Keyboard shortcuts for everything.** Press `?` to see them.
@@ -35,9 +36,13 @@ Then open http://localhost:5173. `npm test` runs the engine tests (Node 20 or ne
 | --- | --- |
 | ![The nested copy placed in perspective, with a handle on each corner](docs/perspective.jpg) | ![The same picture winding into itself](docs/spiral.jpg) |
 
+A hexagon wound into a spiral, a star, and a heart drawn by hand:
+
+![Three pictures that contain themselves: a hexagonal frame winding inward, stars turning inside stars, and hearts inside hearts](docs/shapes.webp)
+
 An endless zoom exported from the app:
 
-![A woman with a copper bob looks through a large magnifying glass, and in the round lens is the same picture of her, for ever](docs/endless.webp)
+![A woman with a copper bob looks through a large magnifying glass, and in the round lens is the same picture of her, for ever](docs/endless.avif)
 
 `examples/` has the project behind it, `greenhouse-lens.json`: an original character made with a local image model, with a round copy fitted to her lens. Beside it are three old pictures that contain themselves, redrawn in code (`scenes.js`) and nested with the app: the 1904 Droste cocoa tin that gave the effect its name, a Royal Baking Powder tin and the Stefaneschi triptych. Open any of the `.json` files in the app to take them apart.
 
@@ -53,6 +58,8 @@ An endless zoom exported from the app:
 
 **Spiral.** The scene becomes a complex plane, and the picture is reached through its logarithm, where one layer is a shift by `a`. Multiplying by `1 + m a / 2πi` turns one full circle into one full circle plus `m` layers. Both are symmetries of the picture, so the spiral closes without a seam.
 
+**Shapes.** A shape only decides where the picture is cut, so everything above holds for all of them. The shader measures each pixel's distance to the polygon in screen pixels, which keeps edges smooth at any size, and skips that for pixels plainly inside or outside. A shape with bays can contain a point on one layer, lose it on the next and have it back on the one after, so a layer only shows where all the larger ones contain the point too. If the limit point falls outside the shape, the copy is eased toward the spot with the most room.
+
 **Painting.** Every layer shows the same sheets, so a mark on screen has one address per layer. An across stroke is drawn at each address and clipped to the part of the picture that the copy leaves uncovered. The local derivative of the mapping gives each dab its shape, so a brush that is round on screen lands as the right ellipse on a stretched layer. One consequence is that painting on one layer changes all of them.
 
 **Paint in front.** The sheets above the copy are in front of it on every layer, including the endless larger ones, so paint over the centre would hide everything. The app adds up how much of the picture the larger ones hide. If it is a lot, their front paint fades with depth, by an amount that depends only on how large the layer looks, so nothing jumps when the view folds.
@@ -65,6 +72,7 @@ An endless zoom exported from the app:
 | --- | --- |
 | `src/flow.js` | Continuous powers of a matrix, and depth along them |
 | `src/recursion.js` | Nesting transform, view, layer addressing |
+| `src/outline.js` | Polygons, stars, tracing a selection and fitting the copy to it |
 | `src/reach.js` | Which layers a mark lands on |
 | `src/stroke.js` | Pointer samples to evenly spaced dabs |
 | `src/pixels.js` | Flood fill and bounds |
@@ -82,7 +90,7 @@ An endless zoom exported from the app:
 | `src/demo.js` | The example picture, painted in code |
 | `src/app.js` | State, controls and wiring |
 
-The first seven have no DOM dependency and are what the tests cover.
+The first eight have no DOM dependency and are what the tests cover.
 
 ## Shortcuts
 
@@ -165,8 +173,9 @@ On a Mac, Ctrl is Command.
 | Spiral on or off | `T` |
 | Unwind the spiral a turn | `,` |
 | Wind the spiral a turn | `.` |
-| Round or rectangular copy | `D` |
-| Corners resize or move freely | `U` |
+| Next shape for the copy | `D` |
+| Fit the copy to the selection | `Shift+D` |
+| What corners do | `U` |
 | Straighten the frame | `Shift+U` |
 | **Move and transform** | |
 | Move the view, copy or sheet | `← ↑ ↓ →` |
